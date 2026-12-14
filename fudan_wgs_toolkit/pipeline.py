@@ -352,6 +352,8 @@ class PheWASPipeline:
         from .annotation_cache import AnnotationCache
         binding = dict(source["binding"], semantics_sha256=_annotation_semantics(),
                        annotation_catalog=self.annotation_catalog, qc_path=self.qc_path)
+        if getattr(self, "_excluded_rows_hash", None):
+            binding["excluded_variant_rows_sha256"] = self._excluded_rows_hash
         return AnnotationCache(source["directory"], binding, source["validate"], source["metrics"],
                                future=getattr(self, "host_memory_set_future", None))
 

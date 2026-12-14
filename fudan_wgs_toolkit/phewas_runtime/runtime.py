@@ -483,6 +483,7 @@ def _thin_pipeline(gds, model, rows, options, configuration, structural=None):
                   if structural is None else structural.position)
     p.qc_path = configuration.get('qc_path', 'annotation/filter')
     p.qc = gds.read_field(p.qc_path) if structural is None else structural.qc
+    p._excluded_rows_hash = getattr(structural, '_excluded_rows_hash', None)
     p.skipped_sets = []
     p._position_sorted = (bool(np.all(p.position[1:] >= p.position[:-1]))
                           if structural is None else structural._position_sorted)
@@ -2158,6 +2159,29 @@ def _batched_gene(groups, repository, broker, metadata, options, configuration, 
                                        for name in ('selected', 'failed')})
 
 
+def _job_profiles(configuration, raw_options):
+    """Keep the serialized policy intact and give each job concrete options.
+
+    Single retains its own variant_type in job arguments. Coding keeps the
+    structural catalog for masks but must never read numeric indel weights.
+    Separate pipeline instances prevent mask or index reuse across modes.
+    """
+    from ..run import _KINDS, _gene_variant_for_kind
+    if raw_options.get('variant_type') != 'phewas':
+        return dict.fromkeys(_KINDS, (AnalysisOptions(**raw_options), configuration))
+    profiles = {}
+    for kind in _KINDS:
+        variant_type = _gene_variant_for_kind('phewas', kind)
+        if variant_type not in profiles:
+            options = AnalysisOptions(**dict(raw_options, variant_type=variant_type))
+            resolved = dict(configuration, analysis_options=dict(
+                configuration['analysis_options'], variant_type=variant_type))
+            if variant_type == 'variant':
+                resolved['annotation_names'] = []
+            profiles[variant_type] = (options, resolved)
+    return {kind: profiles[_gene_variant_for_kind('phewas', kind)] for kind in _KINDS}
+
+
 def run_batched_configuration(configuration, *, model_repository, reader_factory, writer,
                               device='cuda:0', trait_batch_size=32, memory_limit_gib=None,
                               cpu_threads=1, cache_specs=None, device_cache_bytes=512*2**20,
@@ -2283,11 +2307,11 @@ def run_batched_configuration(configuration, *, model_repository, reader_factory
         if maximum is not None and (type(maximum) is not int or maximum < 1):
             raise ValueError('maximum_mask_variants must be a positive integer or None')
         raw_options.update(wrapper_semantics='base', memory_limit_gib=budget)
-        options = AnalysisOptions(**raw_options)
         catalog = configuration.get('annotation_catalog', {})
         if isinstance(catalog, str):
             catalog = json.loads(Path(catalog).read_text())
         configuration['_resolved_annotation_catalog'] = catalog
+        profiles = _job_profiles(configuration, raw_options)
         descriptors, groups = _descriptor_groups(model_repository)
         batch_complete = configuration.get('_continuous_complete_spectrum_batch', False)
         if type(batch_complete) is not bool:
@@ -2295,7 +2319,7 @@ def run_batched_configuration(configuration, *, model_repository, reader_factory
         if batch_complete:
             if any(descriptor['family'] != 'gaussian' for descriptor in descriptors):
                 raise ValueError('continuous complete-spectrum batching requires Gaussian models only')
-            if options.long_mask_method != 'full':
+            if profiles['noncoding'][0].long_mask_method != 'full':
                 raise ValueError('continuous complete-spectrum batching requires the full spectrum policy')
             from .._complete_spectrum_scope import complete_spectrum_batch_scope
             parameters = configuration.get('_continuous_complete_spectrum_batch_parameters', dict(
@@ -2358,16 +2382,28 @@ def run_batched_configuration(configuration, *, model_repository, reader_factory
                             axis = broker.reader_view(first_descriptor['ordered_rows'])
                             with model_repository.acquire([first_descriptor['trait_index']], str(broker.device)) as models:
                                 _check_model(models[0], first_descriptor, metadata, verified)
-                                structural = _thin_pipeline(axis, models[0], axis._axis.samples, options, configuration)
-                            # A lightweight descriptor is enough for mask selection;
-                            # don't pin the first GPU null during all later jobs.
-                            structural.models = [SimpleNamespace(device=broker.device, use_spa=False)]
+                                structures = {}
+                                exclusions = reference.get('excluded_variant_rows')
+                                for options, profile in profiles.values():
+                                    if options.variant_type in structures:
+                                        continue
+                                    structural = _thin_pipeline(axis, models[0], axis._axis.samples, options, profile)
+                                    if exclusions is not None:
+                                        from ..phewas_qc import filtered_labels
+                                        structural.qc = (next(iter(structures.values())).qc if structures
+                                                         else filtered_labels(structural.qc, exclusions))
+                                        structural._excluded_rows_hash = exclusions['sha256']
+                                    # Mask selection must not pin the first GPU null.
+                                    structural.models = [SimpleNamespace(device=broker.device, use_spa=False)]
+                                    structures[options.variant_type] = structural
                             del models
                             for ji, job in enumerate(reference.get('jobs', [])):
-                                configuration['_chromosome_index'] = ci
                                 kind = job.get('kind')
                                 if kind not in kinds:
                                     raise ValueError('unknown association job kind')
+                                options, profile = profiles[kind]
+                                structural = structures[options.variant_type]
+                                profile['_chromosome_index'] = ci
                                 arguments = dict(job.get('arguments', {}))
                                 arguments.pop('chromosome', None)
                                 filename = arguments.pop('promoter_intervals_file', None)
@@ -2403,7 +2439,7 @@ def run_batched_configuration(configuration, *, model_repository, reader_factory
                                                 function(*args)
                                             else:
                                                 function(*args, kind)
-                                        _execute_batched_job(attempt, configuration=configuration,
+                                        _execute_batched_job(attempt, configuration=profile,
                                             host_memory_lease_factory=host_memory_lease_factory, kind=kind,
                                             chromosome_index=ci, job_index=ji, writer=writer, report=report, emit=emit,
                                             trait_indices=[d['trait_index'] for group in current_groups

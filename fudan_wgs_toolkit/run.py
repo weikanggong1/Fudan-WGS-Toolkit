@@ -20,6 +20,14 @@ _MISSING = {"", "na", "nan", "null", "none", "n/a"}
 _KINDS = ("individual", "coding", "noncoding", "ncrna")
 _DEFAULT_MEMORY_LIMIT = None
 _DEFAULT_GENE_VARIANT = "SNV"
+_GENE_VARIANT_TYPES = ("SNV", "Indel", "variant", "phewas")
+
+
+def _gene_variant_for_kind(mode, kind):
+    """Resolve the opt-in PheWAS policy before mask or weight selection."""
+    if mode == "phewas":
+        return "variant" if kind == "coding" else "SNV"
+    return mode
 
 
 def _normalise_chromosomes(value):
@@ -628,7 +636,8 @@ def _annotation_coverage(entry, *, gene_variant_type, analyses, expected_sample_
         if coverage["missing_non_snv"]:
             if coverage.get("allow_missing_non_snv") is not True:
                 raise ValueError("missing non-SNV annotations require an explicit preparation policy")
-            if gene_variant_type != "SNV" and any(kind != "individual" for kind in analyses):
+            if any(_gene_variant_for_kind(gene_variant_type, kind) != "SNV"
+                   for kind in analyses if kind != "individual"):
                 raise ValueError("Indel or all-variant gene analysis requires complete non-SNV annotations")
         if "individual" in analyses:
             entry["_maximum_position"] = int(np.asarray(reader.read_field("position"), dtype=np.int64).max(initial=0))
@@ -749,8 +758,8 @@ def _run_wgs_binary_unlocked(phenotype_csv, covariate_csv, prepared_directory, *
         raise ValueError("seed must be a nonnegative integer")
     if any(type(v) is not int or v < 0 for v in (device_cache_bytes, compact_cache_bytes)) or type(metadata_cache_bytes) is not int or metadata_cache_bytes < 1:
         raise ValueError("cache capacities must be nonnegative; metadata capacity must be positive")
-    if gene_variant_type not in ("SNV", "Indel", "variant"):
-        raise ValueError("gene_variant_type must be SNV, Indel or variant")
+    if gene_variant_type not in _GENE_VARIANT_TYPES:
+        raise ValueError("gene_variant_type must be SNV, Indel, variant or phewas")
     if grm not in ("sparse", "none") or (grm == "none" and grm_file is not None):
         raise ValueError("grm must be sparse or none; grm_file requires sparse mode")
     population = (Path(prepared_directory)/"cache_dataset.json").is_file()
@@ -917,8 +926,8 @@ def _run_wgs_association_unlocked(phenotype_csv, covariate_csv, prepared_directo
         raise ValueError("transform must be none or rint; null_fit_mode must be fp64 or tf32")
     if continuous_transform not in (None, "paper", "none", "rint"):
         raise ValueError("continuous_transform must be None, paper, none or rint")
-    if gene_variant_type not in ("SNV", "Indel", "variant"):
-        raise ValueError("gene_variant_type must be SNV, Indel or variant")
+    if gene_variant_type not in _GENE_VARIANT_TYPES:
+        raise ValueError("gene_variant_type must be SNV, Indel, variant or phewas")
     if grm not in ("sparse", "none") or (grm == "none" and grm_file is not None):
         raise ValueError("grm must be sparse or none; grm_file requires sparse mode")
     population = (Path(prepared_directory)/"cache_dataset.json").is_file()
@@ -1109,7 +1118,7 @@ def main(argv=None):
     parser.add_argument("--host-memory-limit-gib",type=float,default=None,
                         help="shared host task budget in GiB; default detects physical and all finite cgroup limits")
     parser.add_argument("--phenotype-covariates",help="JSON file mapping phenotype names to selected covariate column names")
-    parser.add_argument("--gene-variant-type", choices=("SNV", "Indel", "variant"), default=_DEFAULT_GENE_VARIANT)
+    parser.add_argument("--gene-variant-type", choices=_GENE_VARIANT_TYPES, default=_DEFAULT_GENE_VARIANT)
     for name,default in (("covariance-block-size",4096),
         ("seed",1729),("single-mac-cutoff",20),("single-group-variants",5000),("single-region-size",10_000_000),
         ("individual-effective-block-size",1024),("device-cache-bytes",512*2**20),

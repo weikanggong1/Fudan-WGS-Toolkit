@@ -9,7 +9,7 @@ from numbers import Integral, Real
 
 import numpy as np
 
-from .run import _KINDS
+from .run import _GENE_VARIANT_TYPES, _KINDS
 
 
 def _continuous_performance_configuration(configuration):
@@ -195,7 +195,7 @@ def main(argv=None):
                         help="fill eligible phenotype NaNs with their mean; --no-rm-nan uses available samples")
     parser.add_argument("--continuous-transform", choices=("none", "rint", "paper"), default="none")
     parser.add_argument("--null-fit-mode", choices=("fp64", "tf32"), default="fp64")
-    parser.add_argument("--gene-variant-type", choices=("SNV", "Indel", "variant"), default="SNV")
+    parser.add_argument("--gene-variant-type", choices=_GENE_VARIANT_TYPES, default="SNV")
     parser.add_argument("--long-mask-method", choices=("full", "fastskat", "liu"), default="full")
     parser.add_argument("--single-cross-frame-batches", action=argparse.BooleanOptionalAction, default=False,
                         help="merge bounded Single requests across frames; default keeps physical-frame batches")

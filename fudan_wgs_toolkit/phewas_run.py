@@ -27,7 +27,7 @@ from .phewas_models import SparseKinshipData, prepare_phewas_model
 from ._fit_structure_cache import FitStructureCache
 from .phewas_storage import (ModelRepository, StreamingCSVWriter, atomic_json, digest_file,
                              save_model_store, trait_index_sha256, verify_file, write_trait_index)
-from .run import _implementation_sha256
+from .run import _GENE_VARIANT_TYPES, _implementation_sha256
 from .phewas_cache import _dataset, _analysis_defaults, _stream_bindings, _verify_stream_bindings
 
 
@@ -792,8 +792,8 @@ def build_configuration(cache_directory, *, chromosomes=None, maximum_single_var
     analyses = _selected_analyses(analyses)
     if long_mask_method not in ('full', 'fastskat', 'liu'):
         raise ValueError('long_mask_method must be full, fastskat or liu')
-    if gene_variant_type not in ('SNV', 'Indel', 'variant'):
-        raise ValueError('gene_variant_type must be SNV, Indel or variant')
+    if gene_variant_type not in _GENE_VARIANT_TYPES:
+        raise ValueError('gene_variant_type must be SNV, Indel, variant or phewas')
     for key, value in dict(covariance_block_size=covariance_block_size,
             long_mask_threshold=long_mask_threshold, long_mask_rank=long_mask_rank,
             single_mac_cutoff=single_mac_cutoff, single_group_variants=single_group_variants,
@@ -852,6 +852,9 @@ def build_configuration(cache_directory, *, chromosomes=None, maximum_single_var
             container_directory=entry['container_directory'], metadata_directory=entry['metadata_directory'],
             annotation_index=dict(promoter_intervals_file=entry.get('promoter_intervals')),
             jobs=jobs))
+        if 'excluded_variant_rows' in entry:
+            from .phewas_qc import exclusion_binding
+            schedules[-1]['excluded_variant_rows'] = exclusion_binding(root, entry)
     options = _analysis_defaults(memory_limit_gib, covariance_block_size, long_mask_threshold, long_mask_rank, seed,
                                 long_mask_method=long_mask_method)
     options.update(memory_limit_gib=memory_limit_gib, variant_type=gene_variant_type)
