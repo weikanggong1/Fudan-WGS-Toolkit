@@ -18,6 +18,10 @@ from .cache_runtime.portable import export_metadata
 from .identity import sample_keys
 from .masks import CODING_CATEGORIES_INCL_PTV, NONCODING_CATEGORIES
 from .simulation_profile import normalize_profile
+from .simulation_sampling import prepare_sampling, sample_allele_counts
+from .simulation_ld import LocalLinkage, alleles, normalize_linkage
+from .simulation_missingness import MissingnessModel, normalize_missingness
+from .simulation_annotations import annotation_values, normalize_annotations
 from .storage_plan import directory_storage
 
 ANNOTATION_CATALOG = {
@@ -39,11 +43,36 @@ def _json(path, value):
     store.atomic(path, store.canonical(value))
 
 
-def _position(rows, m, span, seed, chromosome):
+def resolve_distribution_profile(value):
+    """Validate a separate, optional set of non-identifying dependence statistics."""
+    if value is None:
+        return dict(linkage=None, missingness=None, annotations=None)
+    if not isinstance(value, dict):
+        value = json.loads(Path(value).expanduser().read_bytes())
+    if (not isinstance(value, dict) or value.get("format") != "synthetic-wgs-distributions-v1"
+            or set(value) - {"format", "linkage", "missingness", "annotations"}):
+        raise ValueError("expected synthetic-wgs-distributions-v1 aggregate statistics only")
+    spec = dict(linkage=normalize_linkage(value.get("linkage")),
+                missingness=normalize_missingness(value.get("missingness")),
+                annotations=normalize_annotations(value.get("annotations")))
+    if all(x is None for x in spec.values()):
+        raise ValueError("distribution_profile must specify at least one aggregate component")
+    return spec
+
+
+def _position(rows, m, span, seed, chromosome, source_m=None):
     """Invent one distinct coordinate per integer stratum, within a span."""
     rows = np.asarray(rows, dtype=np.int64)
-    first = rows*span//m
-    width = (rows+1)*span//m-first
+    # Preserve local physical density under thinning. Windows of 1,024
+    # synthetic rows are distributed across the span with gaps between them.
+    # Within a window there is still only one position per integer stratum.
+    source_m = max(m, source_m or m)
+    section = rows//1024 * 1024
+    local = rows-section
+    base = section*span//m
+    offset = local*span//source_m
+    first = base+offset
+    width = (local+1)*span//source_m-offset
     state = rows.astype(np.uint64)+np.uint64((seed+int(chromosome)*31) % 2**64)
     state = (state ^ (state >> np.uint64(30)))*np.uint64(0xbf58476d1ce4e5b9)
     state = (state ^ (state >> np.uint64(27)))*np.uint64(0x94d049bb133111eb)
@@ -51,6 +80,7 @@ def _position(rows, m, span, seed, chromosome):
 
 
 def _counts(entry, n, reference_n):
+    """Representative bin counts for bounded storage probes, never realized calls."""
     called, minor = [], []
     for value in entry["frequency_bins"]:
         an = round(value.get("called_alleles_mean", 2*n*(1-value["missing_rate"]))) if n == reference_n else round(2*n*(1-value["missing_rate"]))
@@ -229,14 +259,14 @@ def plan_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_thread
     plan_bytes = sum(len(entry["masks"])*4096+len(entry["frequency_bins"])*1024
                      for entry in profile["chromosomes"])
     global_bytes = sample_bytes+plan_bytes
-    metadata_work = 65536*256 + 16*2**20
+    metadata_work = 65536*384 + 32*2**20
     budget = int(memory_limit_gib*2**30)
-    if budget < global_bytes+metadata_work+64*2**20+n*80:
+    if budget < global_bytes+metadata_work+64*2**20+n*144:
         raise MemoryError("memory_limit_gib cannot admit the synthetic sample axis and one sparse frame")
     max_workers = min(cpu_threads, len(selected))
-    workers = max(1, min(max_workers, (budget-global_bytes)//(metadata_work+64*2**20+n*80)))
+    workers = max(1, min(max_workers, (budget-global_bytes)//(metadata_work+64*2**20+n*144)))
     per_worker = (budget-global_bytes)//workers
-    raw_budget = min(csr.DEFAULT_MAX_BYTES, max(1, (per_worker-metadata_work-64*2**20)//8))
+    raw_budget = min(csr.DEFAULT_MAX_BYTES, max(1, (per_worker-metadata_work-64*2**20-n*64)//8))
     actual_chunk = min(chunk_size, max(1, (raw_budget-4)//(n*(5 if n >= 65536 else 3)+4)))
     if csr._size(actual_chunk, n, actual_chunk*n) > raw_budget:
         raise MemoryError("memory_limit_gib cannot admit one worst-case sparse variant")
@@ -247,7 +277,7 @@ def plan_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_thread
         entry = source[chromosome]
         m = overrides.get(chromosome, max(1, int(round(entry["variants"]*variant_scale))))
         masks = _mask_plan(entry, m/entry["variants"])
-        span = entry.get("position_span", max(m, 2*m))
+        span = entry.get("position_span", 2*max(m, entry["variants"]))
         if span < m:
             raise ValueError("position_span cannot hold the requested number of distinct invented loci")
         if m*span > np.iinfo(np.int64).max:
@@ -257,17 +287,21 @@ def plan_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_thread
                 arguments = job["arguments"]
                 for endpoint in ("start", "end"):
                     ordinal = (arguments[endpoint]-100001)//2
-                    arguments[endpoint] = int(_position([ordinal], m, span, seed, chromosome)[0])
+                    arguments[endpoint] = int(_position([ordinal], m, span, seed, chromosome, entry["variants"])[0])
         if masks["assigned_variants"] > m:
             raise ValueError("scaled disjoint mask atoms exceed chromosome variant count")
         frequency_counts = _apportion(entry["frequency_bins"], m, entry["variants"])
         called, minor = _counts(entry, n, profile["reference_n"])
-        has_variable_locus |= any(count and 0 < ac < an for count, ac, an in zip(frequency_counts, minor, called))
-        missing_samples = (2*n-called+1)//2
-        nnz_bound = sum(int(count)*min(n, int(ac+missing)) for count, ac, missing in zip(frequency_counts, minor, missing_samples))
+        sampling = prepare_sampling(entry, n, profile["reference_n"])
+        has_variable_locus |= bool(np.any((frequency_counts > 0) & (sampling.minor_count > 0)))
+        # Upper bound valid even when a rare count rounds UP or survives thinning.
+        additions = max(n-profile["reference_n"], 0)
+        worst = (np.ceil(sampling.minor_count) + np.ceil(profile["reference_n"]-sampling.called_people)
+                 + 2*additions)
+        nnz_bound = int(np.dot(frequency_counts, np.minimum(worst, n).astype(np.int64)))
         frames = (m+actual_chunk-1)//actual_chunk
         estimate = _estimate_chromosome_storage(entry, masks, n, m, called, minor,
-            frequency_counts, actual_chunk)
+            frequency_counts, actual_chunk, nnz_bound)
         final_estimate += estimate["estimated_final_bytes"]
         final_lower += estimate["sensitivity_lower_bytes"]
         final_upper += estimate["planning_upper_bytes"]
@@ -306,8 +340,8 @@ def plan_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_thread
         uncompressed_upper_bound_bytes=int(raw_upper+root_axis_bytes),
         genotype_encoding="row-delta",
         compression_probe_total_variants=sum(value["storage_estimate"]["probe_variants"] for value in entries),
-        storage_estimate_basis="bounded stratified synthetic CSR compression probes at requested n, exact metadata layout, separate final/temporary files",
-        storage_estimate_limitations="Planning intervals are sensitivity margins, not confidence intervals or measured whole-dataset sizes; synthetic independent calls need not compress like real LD-correlated calls.",
+        storage_estimate_basis="bounded synthetic bin-centre CSR probes, conservative allele text allowance and separate final/temporary files",
+        storage_estimate_limitations="Planning intervals are sensitivity margins, not confidence intervals or measured whole-dataset sizes; probes use independent calls at bin centres and do not simulate LD or individual missingness.",
         storage_limit_bytes=storage_limit_bytes,
         memory_limit_gib=float(memory_limit_gib), budgets_are_estimates=True)
 
@@ -374,12 +408,16 @@ def _variant_exceptions(n, called, minor, rng):
 
 class _Metadata:
     """Field-at-a-time metadata; no chromosome-sized object/string arrays."""
-    def __init__(self, chromosome, m, pairs, segments, seed, span):
+    def __init__(self, chromosome, m, pairs, segments, seed, span, source_m=None, distribution=None):
         self.chromosome, self.n_variants, self.n_samples = chromosome, m, len(pairs)
         self.pairs, self.segments, self.seed = pairs, segments, seed
         self.span = span
+        self.source_m = source_m or m
+        self.distribution = distribution or {}
+        self.assigned = segments[-1]["stop"] if segments else 0
         self.starts = np.asarray([value["start"] for value in segments], dtype=np.int64)
         self.stops = np.asarray([value["stop"] for value in segments], dtype=np.int64)
+        self.indels = np.array([x["annotation"].get("allele") == "A,AT" for x in segments] + [False])
 
     def sample_pairs(self):
         return self.pairs
@@ -387,7 +425,7 @@ class _Metadata:
     def read_field(self, path, indices):
         rows = np.asarray(indices, dtype=np.int64)
         if path == "position":
-            return _position(rows, self.n_variants, self.span, self.seed, self.chromosome)
+            return _position(rows, self.n_variants, self.span, self.seed, self.chromosome, self.source_m)
         if path == "chromosome":
             return np.full(len(rows), self.chromosome)
         if path == "variant.id":
@@ -399,11 +437,17 @@ class _Metadata:
         reverse = {value: key for key, value in ANNOTATION_CATALOG.items()}
         name = reverse.get(path, path)
         if name in ANNOTATION_NAMES:
-            state = rows.astype(np.uint64)+np.uint64((self.seed+int(self.chromosome)*31+ANNOTATION_NAMES.index(name)*12289) % 2**64)
-            state = (state ^ (state >> np.uint64(30)))*np.uint64(0xbf58476d1ce4e5b9)
-            state = (state ^ (state >> np.uint64(27)))*np.uint64(0x94d049bb133111eb)
-            return .5+(state % np.uint64(34500)).astype(np.float64)/1000
-        default = "A,C" if path == "allele" else "intergenic" if name == "GENCODE.Category" else ""
+            return annotation_values(rows, ANNOTATION_NAMES.index(name), self.seed,
+                                     self.chromosome, self.distribution.get("annotations"))
+        if path == "allele":
+            # Only synthetic PTV indels override the background substitution.
+            result = alleles(rows, self.seed, self.chromosome, self.distribution.get("linkage"), self.assigned)
+            if not self.segments:
+                return result
+            locations = np.searchsorted(self.stops, rows, side="right")
+            result[self.indels[locations]] = "A,AT"
+            return result
+        default = "intergenic" if name == "GENCODE.Category" else ""
         result = np.full(len(rows), default, dtype=object)
         if not len(self.segments):
             return result
@@ -472,6 +516,8 @@ def _estimate_metadata_bytes(entry, masks, n, m):
             if values.dtype.kind in "OUS":
                 text_bytes = sum(len(str(value).encode("utf-8"))*count
                                  for value, count in zip(values, weights))
+                if name == "allele":
+                    text_bytes = 4*m
                 field_bytes = text_bytes+9*m+8+256
                 temporary = 8*(m+1)
             else:
@@ -487,7 +533,7 @@ def _estimate_metadata_bytes(entry, masks, n, m):
     return int(total), int(largest_temporary+8*2**20)
 
 
-def _estimate_chromosome_storage(entry, masks, n, m, called, minor, frequency_counts, chunk):
+def _estimate_chromosome_storage(entry, masks, n, m, called, minor, frequency_counts, chunk, nnz_upper):
     """Estimate compressed payload independently from raw safety bounds.
 
     Up to 12 strata are ordered by expected exception count and partitioned
@@ -541,8 +587,6 @@ def _estimate_chromosome_storage(entry, masks, n, m, called, minor, frequency_co
     metadata, temporary = _estimate_metadata_bytes(entry, masks, n, m)
     genotype_cap = int(math.ceil(genotype_estimate*1.75))+8*2**20
     metadata_upper = int(math.ceil(metadata*1.05))+2**20
-    nnz_upper = sum(int(count)*min(n, int(ac+(2*n-an+1)//2))
-                    for count, ac, an in zip(frequency_counts, minor, called))
     uncompressed_upper = (nnz_upper*(5 if n >= 65536 else 3)+4*(m+frames)+24*m+
                           frames*(2048+store.INDEX.itemsize+768)+8*n+metadata)
     return dict(encoding="row-delta", codec="zstd level 3", method="stratified synthetic frames at unchanged n/AC/AN",
@@ -558,14 +602,42 @@ def _estimate_chromosome_storage(entry, masks, n, m, called, minor, frequency_co
         sensitivity="50% to 175% of probed genotype estimate plus metadata; not a confidence interval or a guaranteed completion bound")
 
 
-def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, chunk):
+def _sampled_frames(source, frequencies, n, reference_n, seed, metadata, linkage, chunk):
+    """Order common sites in bounded, I/O-independent windows, then emit frames."""
+    cache = prepare_sampling(source, n, reference_n)
+    m = metadata.n_variants
+    # Carry a partial frame between blocks. No sorting or RNG uses the I/O size.
+    tail = None
+    for begin in range(0, m, 32768):
+        size = min(32768, m-begin)
+        bins = frequencies.take(size)
+        an, mac = sample_allele_counts(source, bins, n, reference_n, seed, begin, cache)
+        rows = np.arange(begin, begin+size, dtype=np.int64)
+        positions = metadata.read_field("position", rows)
+        alleles_here = metadata.read_field("allele", rows)
+        eligible = (mac >= .05*an) & (an >= 1.98*n)
+        eligible &= np.fromiter((len(x) == 3 for x in alleles_here), dtype=bool, count=size)
+        linkage.arrange(positions, eligible & (rows >= metadata.assigned), an, mac, bins)
+        arrays = (bins, an, mac, positions, alleles_here, eligible)
+        if tail is not None:
+            arrays = tuple(np.concatenate((prev, new)) for prev, new in zip(tail, arrays))
+        length = len(arrays[0])
+        until = length if begin+size == m else length-length%chunk
+        for off in range(0, until, chunk):
+            yield tuple(v[off:off+chunk] for v in arrays)
+        tail = tuple(v[until:] for v in arrays) if until < length else None
+
+
+def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, chunk, distribution):
     started = time.perf_counter()
     chromosome, m = entry["name"], entry["variants"]
     mask_plan = entry["mask_plan"]
     segments = mask_plan["segments"]
     directory = prepared/("chr"+chromosome)
     binding = dict(synthetic=True, source_format="synthetic-generated", seed=seed,
-                   chromosome=chromosome, profile_sha256=hashlib.sha256(store.canonical(source)).hexdigest())
+                   chromosome=chromosome, simulation_model="diploid-local-v2",
+                   distribution_sha256=hashlib.sha256(store.canonical(distribution)).hexdigest(),
+                   profile_sha256=hashlib.sha256(store.canonical(source)).hexdigest())
     writer = store.Writer(directory, binding, np.arange(n, dtype=np.int64), m,
         source_bytes=None, storage_limit_bytes=entry["genotype_storage_limit_bytes"],
         chunk=chunk, streaming=True, sample_encoding="row-delta")
@@ -582,49 +654,69 @@ def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, 
     segment_stops = np.asarray([value["stop"] for value in segments], dtype=np.int64)
     causal, causal_path, causal_priority = None, None, 0
     half_missing_total = missing_total = alt_total = 0
-    for start in range(0, m, chunk):
-        size = min(chunk, m-start)
-        bin_indices = frequencies.take(size)
+    metadata = _Metadata(chromosome, m, pairs, segments, seed, entry["position_span"],
+                         source["variants"], distribution)
+    missing = MissingnessModel(n, seed, distribution["missingness"])
+    linkage = LocalLinkage(n, seed, chromosome, missing, distribution["linkage"])
+    actual_rare = monomorphic = singletons = 0
+    total_an = np.zeros_like(called)
+    total_mac = np.zeros_like(minor)
+    sum_maf = np.zeros_like(target_maf, dtype=np.longdouble)
+    start = 0
+    for bin_indices, expected_called, expected_minor, positions, labels, common in _sampled_frames(
+            source, frequencies, n, reference_n, seed, metadata, linkage, chunk):
+        size = len(bin_indices)
+        np.add.at(total_an, bin_indices, expected_called)
+        np.add.at(total_mac, bin_indices, expected_minor)
+        np.add.at(sum_maf, bin_indices, np.divide(expected_minor, expected_called,
+                  out=np.zeros(size, dtype=float), where=expected_called > 0))
+        rare_here = (expected_minor > 0) & (expected_minor < expected_called*.01)
+        actual_rare += int(rare_here.sum())
+        monomorphic += int(np.count_nonzero(expected_minor == 0))
+        singletons += int(np.count_nonzero(expected_minor == 1))
         offsets = np.zeros(size+1, dtype="<u4")
         index_parts, value_parts = [], []
         for local, bin_index in enumerate(bin_indices):
             ordinal = start+local
             rng = np.random.default_rng(np.random.SeedSequence([seed, int(chromosome), ordinal, 800]))
-            indices, states = _variant_exceptions(n, int(called[bin_index]), int(minor[bin_index]), rng)
+            an, ac = int(expected_called[local]), int(expected_minor[local])
+            indices, states = linkage.draw(int(positions[local]), an, ac, common[local], rng)
+            indices = indices.astype(csr._sample_dtype(n), copy=False)
             index_parts.append(indices)
             value_parts.append(states)
             offsets[local+1] = int(offsets[local])+len(indices)
             observed_bins[bin_index] += 1
-            half_missing_total += int((2*n-called[bin_index]) % 2)
-            missing_total += int((2*n-called[bin_index])//2)
-            alt_total += int(minor[bin_index])
-            if ordinal < mask_plan["assigned_variants"] and observed_rare[bin_index]:
+            missing_total += (2*n-an)//2
+            alt_total += ac
+            if ordinal < mask_plan["assigned_variants"] and rare_here[local]:
                 segment = segments[int(np.searchsorted(segment_stops, ordinal, side="right"))]
                 for category in segment["memberships"]:
                     key = segment["kind"], segment["group"], category
                     observed_masks[key] = observed_masks.get(key, 0)+1
-            priority = 2 if minor[bin_index] >= 20 and minor[bin_index] >= called[bin_index]*.01 else 1
-            if priority > causal_priority and 0 < minor[bin_index] < called[bin_index]:
+            priority = 2 if ac >= 20 and ac >= an*.01 else 1
+            if priority > causal_priority and 0 < ac < an:
                 dosage = np.zeros(n, dtype=np.float64)
-                p = minor[bin_index]/max(1, called[bin_index])
+                p = ac/max(1, an)
                 dosage[indices] = np.asarray([0, 1, 2, 2*p, p, 1+p])[states]
                 if dosage.std() > 0:
                     causal_path = inputs/("causal_chr"+chromosome+".npy")
                     np.save(causal_path, dosage, allow_pickle=False)
-                    reference, alternate = ("A", "AT") if ordinal < mask_plan["assigned_variants"] and segments[int(np.searchsorted(segment_stops, ordinal, side="right"))]["annotation"].get("allele") == "A,AT" else ("A", "C")
-                    causal = dict(chromosome=chromosome, index=ordinal, position=int(_position([ordinal], m, entry["position_span"], seed, chromosome)[0]),
+                    reference, alternate = labels[local].split(",")
+                    causal = dict(chromosome=chromosome, index=ordinal, position=int(positions[local]),
                                   reference=reference, alternate=alternate)
                     causal_priority = priority
         indices = np.concatenate(index_parts) if index_parts else np.empty(0, dtype=csr._sample_dtype(n))
         states = np.concatenate(value_parts) if value_parts else np.empty(0, dtype=np.uint8)
         counts = csr.integer_counts(offsets, indices, states, size, n)
-        expected_called, expected_minor = called[bin_indices], minor[bin_indices]
+        half_missing_total += int(counts["half_missing_samples"].sum())
         if not (np.array_equal(counts["called_alleles"], expected_called) and
                 np.array_equal(counts["called_alleles"]-counts["reference_alleles"], expected_minor)):
             raise ValueError("synthetic exception construction differs from target allele counts")
         writer.append_compact(offsets, indices, states, counts)
-    container_manifest = writer.finish()
-    metadata = _Metadata(chromosome, m, pairs, segments, seed, entry["position_span"])
+        start += size
+    if start != m or half_missing_total:
+        raise RuntimeError("incomplete simulation or unexpected half-missing call")
+    writer.finish()
     fields = ["position", "chromosome", "variant.id", "allele", QC_PATH,
               "annotation_available", *ANNOTATION_CATALOG.values()]
     coverage = dict(n_variants=m, matched_variants=m, missing_snv=0, missing_non_snv=0,
@@ -637,9 +729,11 @@ def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, 
     gene_path = catalogs/("chr"+chromosome+".genes.json")
     _json(gene_path, dict(jobs=mask_plan["jobs"], synthetic=True))
     promoter_path = catalogs/("chr"+chromosome+".promoters.json")
-    promoters = [[chromosome, int(_position([segment["start"]], m, entry["position_span"], seed, chromosome)[0]),
-                  int(_position([segment["stop"]-1], m, entry["position_span"], seed, chromosome)[0])]
-                 for segment in segments if segment["annotation"].get("promoter")]
+    promoters = []
+    for segment in segments:
+        if segment["annotation"].get("promoter"):
+            ends = metadata.read_field("position", [segment["start"], segment["stop"]-1])
+            promoters.append([chromosome, *map(int, ends)])
     _json(promoter_path, promoters)
     audit = []
     for target in mask_plan["targets"]:
@@ -648,13 +742,17 @@ def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, 
     inferred_audit = [dict(target, observed_rare_m=observed_masks.get(
         (target["kind"], target["group"], target["category"]), 0))
         for target in mask_plan["inferred_masks"]]
-    realized_maf = np.divide(minor, called, out=np.zeros(len(called), dtype=np.float64), where=called > 0)
+    denominator = np.maximum(observed_bins, 1)
+    realized_maf = np.asarray(sum_maf / denominator, dtype=float)
     total_variants = max(1, int(observed_bins.sum()))
     maf_error = np.abs(realized_maf-target_maf)
     report = dict(chromosome=chromosome, variants=m, assigned_mask_variants=mask_plan["assigned_variants"],
-        annotation_weight_channels=len(ANNOTATION_NAMES), annotation_weights="invented scores; functional database values are not reproduced",
+        annotation_weight_channels=len(ANNOTATION_NAMES),
+        annotation_weights="aggregate SNV score model" if distribution["annotations"] else "artificial independent scores",
+        genotype_model="diploid-local-v2", linked_common_pairs=linkage.links,
+        singleton_variants=singletons, generated_bin_statistics="per-bin means, zero for unoccupied bins",
         source_reference_n=reference_n, generated_n=n, gene_jobs=len(mask_plan["jobs"]),
-        position_span=entry["position_span"], coordinates="invented stratified coordinates; no original loci retained",
+        position_span=entry["position_span"], coordinates="synthetic strata with local density retained within 1024-row windows",
         frequency_counts=observed_bins.tolist(), target_frequency_counts=entry["frequency_counts"],
         frequency_counts_exact=observed_bins.tolist() == entry["frequency_counts"],
         mask_audit=audit, mask_counts_exact=all(value["matched"] for value in audit) and not mask_plan["problems"],
@@ -662,12 +760,13 @@ def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, 
         inferred_mask_audit=inferred_audit,
         additional_inferred_eligible_mask_rows=sum(value["observed_rare_m"] >= 2 for value in inferred_audit),
         incompatible_targets=mask_plan["problems"], source_allele_count_bins=source["frequency_bins"],
-        generated_bin_called_alleles=called.tolist(), generated_bin_minor_ac=minor.tolist(),
+        generated_bin_called_alleles_sum=total_an.tolist(), generated_bin_minor_ac_sum=total_mac.tolist(),
+        generated_bin_called_alleles=(total_an/denominator).tolist(),
+        generated_bin_minor_ac=(total_mac/denominator).tolist(),
         generated_bin_maf=realized_maf.tolist(),
         maf_rounding_max_absolute_error=float(maf_error[observed_bins > 0].max(initial=0)),
         maf_rounding_weighted_mean_absolute_error=float(np.dot(observed_bins, maf_error)/total_variants),
-        physical_rare_variants=int(observed_bins[observed_rare].sum()),
-        monomorphic_variants=int(observed_bins[minor == 0].sum()),
+        physical_rare_variants=actual_rare, monomorphic_variants=monomorphic,
         full_missing_calls=missing_total, half_missing_calls=half_missing_total,
         alternate_alleles=alt_total, causal_variant=causal,
         causal_dosage_path=str(causal_path) if causal_path else None,
@@ -683,8 +782,9 @@ def _generate_one(prepared, inputs, source, entry, pairs, n, reference_n, seed, 
 
 def build_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_threads=8,
                              memory_limit_gib=8, chunk_size=256, storage_limit_bytes=None,
-                             variant_scale=1.0, variants_per_chromosome=None):
+                             variant_scale=1.0, variants_per_chromosome=None, distribution_profile=None):
     """Create only inputs/ and prepared/; no retained raw genotype source."""
+    distribution = resolve_distribution_profile(distribution_profile)
     started = time.perf_counter()
     profile = normalize_profile(profile)
     plan = plan_simulated_prepared(root, profile, n, chromosomes, seed, cpu_threads,
@@ -708,13 +808,16 @@ def build_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_threa
     source_entries = {entry["name"]: entry for entry in profile["chromosomes"]}
     def generate(entry):
         return _generate_one(prepared, inputs, source_entries[entry["name"]], entry, pairs, n,
-                             profile["reference_n"], seed, plan["frame_chunk_size"])
+                             profile["reference_n"], seed, plan["frame_chunk_size"], distribution)
     if plan["chromosome_workers"] > 1:
         with ThreadPoolExecutor(max_workers=plan["chromosome_workers"]) as pool:
             results = list(pool.map(generate, plan["entries"]))
     else:
         results = [generate(entry) for entry in plan["entries"]]
     entries, reports = [value[0] for value in results], [value[1] for value in results]
+    causal_report = next((report for report in reports if report["causal_dosage_path"]), None)
+    if causal_report is None:
+        raise ValueError("no variable locus after sampling; increase the sample or variant count")
     dataset = dict(schema_version=2, sample_identifier_format="fid_iid_json",
         sample_pairs="sample_pairs.npy", sample_ids="sample_ids.npy", chromosomes=entries,
         annotation_catalog=ANNOTATION_CATALOG, annotation_names=ANNOTATION_NAMES, qc_path=QC_PATH,
@@ -724,9 +827,6 @@ def build_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_threa
     raw = store.canonical(dataset)
     store.atomic(prepared/"dataset.json", raw)
     store.atomic(prepared/"COMPLETE", hashlib.sha256(raw).hexdigest().encode())
-    causal_report = next((report for report in reports if report["causal_dosage_path"]), None)
-    if causal_report is None:
-        raise ValueError("generated profile has no nonconstant locus for phenotype generation")
     public_plan = {key: value for key, value in plan.items() if key != "entries"}
     return dict(completed=True, prepared_directory=str(prepared), sample_pairs_path=str(pair_path),
         causal_dosage_path=causal_report["causal_dosage_path"], causal_variant=causal_report["causal_variant"],
@@ -736,5 +836,5 @@ def build_simulated_prepared(root, profile, n, chromosomes, seed=1729, cpu_threa
         frequency_counts_exact=all(report["frequency_counts_exact"] for report in reports),
         resource_plan=public_plan, seconds=time.perf_counter()-started,
         measured_prepared_storage=directory_storage(prepared),
-        frequency_policy="preserve profile MAF; integer MAC/called rounding changes low-count eligibility when n changes",
-        mask_policy="published marginal M and feasible within-coding overlaps are calibrated; absent published masks are inferred unknowns and may emit additional rows; noncoding atoms are disjoint; biological LD and original variant intersections are not reproduced")
+        frequency_policy="source-bin inventory is fixed; per-site diploid and minor counts are sampled without replacement for smaller cohorts",
+        mask_policy="published marginal M and feasible within-coding overlaps are calibrated; absent published masks are inferred unknowns and may emit additional rows; noncoding atoms are disjoint; only local common-SNV dependence is modelled; original intersections are not reproduced")

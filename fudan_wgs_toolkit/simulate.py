@@ -234,15 +234,19 @@ def generate_simulated_data(output_directory, *, n=None, calibration_profile=Non
                             seed=1729, phenotype_missing_rate=0.02,
                             covariate_missing_rate=0.0, case_fraction=0.2,
                             causal_effect=0.35, chunk_size=256, cpu_threads=8,
-                            memory_limit_gib=8, storage_limit_gib=None, dry_run=False):
+                            memory_limit_gib=8, storage_limit_gib=None, dry_run=False,
+                            distribution_profile=None):
     """Generate direct prepared inputs and independent numeric phenotype CSVs.
 
     Reference calibration consumes aggregate statistics only and is required
     by default; absent private configuration fails before output creation.
     ``preset='small'`` selects an invented, reproducible software-test profile.
     ``n=None`` uses its reference sample size. Changing n preserves target MAF
-    while integer MAC changes with the simulated denominator. ``variant_scale``
-    scales chromosome counts and mask sizes; 1 retains the calibrated counts.
+    in expectation. A smaller n samples called individuals and their alleles
+    without replacement. Optional ``distribution_profile`` is a JSON path or
+    dict of linkage, missingness and/or numeric annotation aggregates. Omitted
+    components use artificial parameters, explicitly listed in the report.
+    ``variant_scale`` scales chromosome counts and mask sizes; 1 retains the calibrated counts.
 
     CSVs contain literal FID/IID and at least two selected binary or continuous
     columns. Missingness is independently sampled per trait; covariates are
@@ -285,8 +289,19 @@ def generate_simulated_data(output_directory, *, n=None, calibration_profile=Non
     if root.exists() and not dry_run:
         raise FileExistsError("synthetic output directory already exists; choose a fresh directory")
     from .simulation_profile import resolve_profile
-    from .simulate_prepared import build_simulated_prepared, plan_simulated_prepared
+    from .simulate_prepared import (build_simulated_prepared, plan_simulated_prepared,
+                                    resolve_distribution_profile)
+    distribution = resolve_distribution_profile(distribution_profile)
+    distribution_binding = dict(
+        model="diploid-local-v2",
+        calibrated_components=[k for k, v in distribution.items() if v is not None],
+        artificial_components=[k for k, v in distribution.items() if v is None],
+        sha256=hashlib.sha256(json.dumps(distribution, sort_keys=True,
+                        separators=(",", ":"), allow_nan=False).encode()).hexdigest())
+    distribution_profile = (dict(format="synthetic-wgs-distributions-v1", **distribution)
+                            if any(x is not None for x in distribution.values()) else None)
     profile, provenance = resolve_profile(calibration_profile, preset)
+    provenance["distribution"] = distribution_binding
     selected = _chromosomes(chromosomes, [str(entry["name"]) for entry in profile["chromosomes"]])
     if n is None:
         n = profile["reference_n"]
@@ -317,7 +332,8 @@ def generate_simulated_data(output_directory, *, n=None, calibration_profile=Non
     _write_json(root / "simulation.pending.json", dict(synthetic=True, configuration=configuration,
         calibration=provenance, resource_plan=resources))
     prepared = build_simulated_prepared(root, profile, n, selected, seed, cpu_threads,
-        memory_limit_gib, chunk_size, resources["storage_limit_bytes"], variant_scale=variant_scale)
+        memory_limit_gib, chunk_size, resources["storage_limit_bytes"], variant_scale=variant_scale,
+        distribution_profile=distribution_profile)
     from .identity import validate_sample_pairs
     pairs = validate_sample_pairs(np.load(prepared["sample_pairs_path"], allow_pickle=False),
                                   where="simulated prepared population")
@@ -356,7 +372,9 @@ def generate_simulated_data(output_directory, *, n=None, calibration_profile=Non
         generation_seconds=time.perf_counter() - started, total_seconds=time.perf_counter() - started,
         measured_storage=directory_storage(root, exclude=("simulation.pending.json", "simulation.json")),
         limitations=["Coordinates, samples, calls, gene labels and weights are synthetic; calibration uses aggregate statistics only.",
-            "Target MAF is retained when n changes; integer MAC and observed mask membership can change.",
+            "Frequency counts refer to source bins. Realized MAC and observed mask membership vary with sampling.",
+            "Only local common-SNV dependence is generated. No ancestry, pedigree or rare-haplotype model.",
+            "Finite annotation scores target scorable SNVs. Non-SNV annotation missingness is not modelled.",
             "Synthetic comparison cannot replace same-input scientific validation against an official implementation.",
             "Memory and disk estimates are admission estimates; the prepared writer also enforces explicit byte budgets."],
         files=files, manifest=str(root / "simulation.json"))
@@ -371,9 +389,11 @@ def main():
     parser.add_argument("--output-directory", type=Path, required=True,
                         help="fresh output directory for prepared/, inputs/ and simulation.json")
     parser.add_argument("--n", type=int,
-                        help="synthetic sample count >=128; default: calibration reference_n; MAF is retained as n changes")
+                        help="synthetic sample count >=128; default: calibration reference_n; a smaller n draws called individuals and minor copies without replacement")
     parser.add_argument("--calibration-profile", type=Path,
                         help="private aggregate calibration JSON; otherwise use environment or private user configuration")
+    parser.add_argument("--distribution-profile", type=Path,
+                        help="optional aggregate LD, missingness and SNV score model JSON")
     parser.add_argument("--preset", choices=("reference", "small"), default="reference",
                         help="reference requires calibrated aggregates; small is an explicitly artificial software-test preset")
     parser.add_argument("--chromosomes", nargs="+", default=["all"],

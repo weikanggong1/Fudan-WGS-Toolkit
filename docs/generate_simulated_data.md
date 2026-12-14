@@ -10,12 +10,14 @@
 
 真实的逐染色体计数、频谱、匿名 M 表及来源绑定留在私有环境。公共仓库提供生成方法、校准格式和完全人工的 `preset="small"`，没有参考文件时明确报错，不使用人工小规模作为参考默认值。
 
+从 0.14.0 起，`calibration_profile` 继续描述位点频谱和 mask 规模，新增的 `distribution_profile` 描述常见 SNP 的局部 LD、个人缺失倾向及 11 路 SNV 数值注释。后者可单独提供任一模块。没有给出某个模块时，程序采用人工参数，并在 `calibration.distribution.artificial_components` 记录。稀有变异下采样始终采用新版计数规则。
+
 ```mermaid
 flowchart TD
     PROFILE["私有汇总校准 / 显式 small 人工预设"] --> CHECK["核对格式、计数和 mask 关系"]
     CHECK --> PLAN["按 n、位点规模、稀疏度预估内存与磁盘"]
-    PLAN --> CALLS["逐位点构造人工等位基因调用\nMAF 保持，整数 MAC 随 n 缩放"]
-    CHECK --> ANNOT["人工坐标、身份、注释和 mask 归属"]
+    PLAN --> CALLS["按人和等位基因逐级抽样\n分配个体缺失和局部单倍型"]
+    CHECK --> ANNOT["生成窗口坐标、碱基类型和相关数值注释"]
     CALLS --> PREP["生产格式的六状态稀疏 prepared\n逐帧计数、压缩、SHA 和完成清单"]
     ANNOT --> PREP
     PREP --> PHENO["人工 dosage + 协变量\n二分类 / 连续表型与独立缺失"]
@@ -45,7 +47,7 @@ def main():
     simulation_report = generate_simulated_data(
         output_directory=simulated_data_directory,
         preset="small",                 # 完全人工的格式与接口测试预设。
-        n=1000,                         # 样本数；改变 n 时保持目标 MAF。
+        n=1000,                         # 样本数；减少人数时按无放回抽样生成计数。
         chromosomes=[21, 22],
         variant_scale=1.0,               # small 中每条 1,024 个位点。
         phenotype_type="both",
@@ -93,7 +95,7 @@ if __name__ == "__main__":
 
 ### 参考规模生成
 
-私有参考文件配置完成后，不需要再次访问原始个体数据。下面保留所有染色体的物理位点数和 mask 目标，只将样本数改为 10,000：
+下面的示例保留原位点数和 mask 目标，将人数减至 10,000。人数缩减会减少可观察到的稀有位点，各分组实际合格数可能下降。首次运行可增加 `variant_scale=0.001` 缩减位点数，并先用 `dry_run=True` 检查空间。
 
 ```python
 from fudan_wgs_toolkit import generate_simulated_data
@@ -102,6 +104,7 @@ if __name__ == "__main__":
     reference_simulation_report = generate_simulated_data(
         output_directory="work/simulated_reference_n10000",
         calibration_profile="/private/calibration/simulation_profile.json",
+        distribution_profile="/private/calibration/distributions.json",  # 可选的聚合分布参数。
         n=10000,
         phenotype_type="binary",
         n_binary_traits=16,
@@ -141,6 +144,7 @@ print(resource_plan["generation_fits_available_disk"])
 | `output_directory` | 必填 | 字符串或 `Path`；生成时必须是不存在的新目录，不覆盖已有输入或恢复半成品。dry_run 只定位目标文件系统，不写入。 |
 | `n` | `None` | 整数且至少 128。None 使用校准文件的 `reference_n`；small 使用 1,000。 |
 | `calibration_profile` | `None` | 私有校准 JSON 路径或 Python 字典。reference 模式可由环境变量或用户配置指定，small 不接受该参数。 |
+| `distribution_profile` | `None` | 可选 JSON 路径或 Python 字典。提供 `linkage`、`missingness`、`annotations` 中至少一项，用于模拟位点间和个体间差异。每一项都独立于原频谱文件。 |
 | `preset` | `"reference"` | reference 使用私有汇总；small 为完全人工的 22 条染色体、每条 1,024 位点及 15 类 mask 测试预设。 |
 | `chromosomes` | `"all"` | 校准文件中全部染色体，或不重复的 1–22 列表；接受整数、数字字符串及 `chr` 前缀。 |
 | `variant_scale` | `1.0` | 正有限数。逐染色体位点数及 mask 目标按比例取整；1 保留校准规模。取整后的嵌套关系或 M<2 可以改变输出 mask 数，须查实际审计。 |
@@ -164,7 +168,7 @@ print(resource_plan["generation_fits_available_disk"])
 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 python run_simulated_example.py
 ```
 
-内存估算覆盖样本向量、有限大小的 metadata 块、并发 worker 和紧凑遗传帧，不分配 `n × 整条染色体位点数` 的稠密矩阵。磁盘估计对每条染色体最多取12个稀疏度分层、每层最多8个人工位点，保持目标 n、AC 和 AN，以实际 row-delta / Zstd 编码测量并按频谱库存外推；metadata 按真实字段布局核算。人工独立调用与真实 LD 数据的压缩率可以不同。
+内存估算覆盖样本向量、有限大小的 metadata 块、并发 worker 和紧凑遗传帧，不分配 `n × 整条染色体位点数` 的稠密矩阵。磁盘估计对每条染色体最多取12个稀疏度分层、每层最多8个人工位点，使用目标 n 与分箱中心的 AC 和 AN，以实际 row-delta / Zstd 编码测量并按频谱库存外推；metadata 按字段布局和等位基因文本上限估算。压缩探测保持独立调用，正式生成还会加入抽样、个体缺失倾向和局部 LD，压缩率可能不同。
 
 最终大小估计、规划余量、临时峰值和未压缩上界分开报告。基因型规划上限采用探测估计的175%加固定余量，metadata 另加5%及固定余量；这些是准入余量，不是统计置信区间或完成保证。峰值还包括并发 metadata 字段从 `.raw` 复制为 NPY 时的临时共存。writer 逐帧检查实际字节预算及剩余磁盘；超出时保留未完成现场，不能把它作为完成数据读取。真实源数据准备的源 BED 10%基因型缓存规则保留，metadata 与原始输入另计。
 
@@ -191,7 +195,7 @@ reference 模式依次使用：
 | `reference_n` | 原始遗传样本轴大小，整数且至少128。用于 MAF / MAC 的样本量缩放。 |
 | `chromosomes` | 染色体对象列表，`name` 为唯一的 1–22，`variants` 为该染色体物理位点数。 |
 | `frequency_bins` | 每条染色体的联合频谱列表；每项含整数 `count`、`maf∈[0,0.5]`、`missing_rate∈[0,1]`。count 合计必须等于 variants。 |
-| `minor_ac_mean`, `called_alleles_mean` | frequency bin 中可选的参考 MAC / 已调用等位基因数均值，供参考 n 下恢复整数计数。 |
+| `minor_ac_mean`, `called_alleles_mean` | frequency bin 中可选的参考 MAC / 已调用等位基因数均值，用于构造抽样前的完整二倍体与次要等位基因计数。 |
 | `minor_ac_low`, `minor_ac_high` | 可选的参考 MAC 分箱边界，只保存汇总，不包含个体调用。 |
 | `masks` | 每条染色体的匿名目标列表，每项含 `kind`、非负整数 `group`、规范 `category` 和整数 `m≥2`；kind/group/category 组合唯一。 |
 | `position_span` | 可选的染色体坐标跨度汇总，不小于 variants；只限定人工位置范围，不保留原始坐标。省略时人工跨度为 `2×variants`。 |
@@ -199,13 +203,55 @@ reference 模式依次使用：
 
 该格式只需要汇总统计。原始样本标识、疾病名、字段编号、坐标、基因名和关联 P 值均不作为生成输入。参考文件及生成后的逐位点 / 逐 mask 审计文件应留在私有存储。
 
+### 可选分布校准文件
+
+顶层 `format` 取 `synthetic-wgs-distributions-v1`。其余三项只接受汇总统计。文件路径由 `distribution_profile` 或 `--distribution-profile` 指定，不包含参与者、基因及位点明细。校验失败时停止，不回退到人工参数。
+
+| 模块 | 字段及含义 |
+| --- | --- |
+| `linkage` | `transitions` 为 3 × 7 × 11 非负整数频数，每个距离层总数须为正。第一维的间距为 (0,100]、(100,500]、(500,50000] bp，第二维按两个 MAF 的 logit 绝对差分层，上界依次为 0.025、0.1、0.22、0.5、1、2、正无穷。最后一维按有符号的相对关联强度取最近中心，中心依次为 −1、−0.9、−0.7、−0.4、−0.15、0、0.15、0.4、0.7、0.9、1。`snv_counts` 为 A、C、G、T 顺序的 12 个 REF→ALT 计数，按 REF 在外、ALT 在内遍历并跳过相同碱基。`non_snv` 为非 SNV 数。 |
+| `missingness` | `quantile_edges` 为从 0 到 1 严格递增的个体风险分层边界。`weights` 为各层相对缺失倾向，取正且单调不减，比边界少一个元素。 |
+| `annotations` | `format` 取 `synthetic-wgs-annotations-v1`。`probabilities` 是 [0,1] 内严格递增的分位概率。`score_quantiles` 为 11 × 概率数的非负分位数，逐行递增或相等。第二通道应允许计算有限互补分值。`normal_correlation` 是秩正态化之后的 11 × 11 对称正定相关矩阵。 |
+
+本地分布文件应与目标队列匹配。下方示例只演示如何提供个人缺失倾向的人工值。
+
+```python
+from fudan_wgs_toolkit import generate_simulated_data
+
+distribution_parameters = {
+    "format": "synthetic-wgs-distributions-v1",
+    "missingness": {
+        "quantile_edges": [0.0, 0.8, 1.0],
+        "weights": [0.7, 2.2],
+    },
+}
+report = generate_simulated_data(
+    output_directory="work/simulation_small_missing",
+    preset="small",
+    chromosomes=[21],
+    distribution_profile=distribution_parameters,
+    cpu_threads=1,
+)
+print(report["calibration"]["distribution"])
+```
+
+`calibrated_components` 仅表示使用了提供的参数。输入的真实性和对目标队列的适用性需要由调用方核实。
+
 ## 4. 遗传、mask 与表型的生成方式
 
-### MAF 保持与 MAC 缩放
+### 位点频率和稀有变异下采样
 
-每条染色体保留频谱各 bin 的位点库存；缩放位点数时采用总数守恒的分配。每个位点从剩余库存随机取一个 bin，根据 MAF 与缺失率确定已调用等位基因数 AN 和 MAC，再随机分配到人工样本的单倍型。参考样本量下可采用 bin 的参考计数均值；改变 n 时约为 `AN≈2n×(1−missing_rate)`、`MAC≈AN×MAF`，均取合法整数。
+按染色体分配频率箱的物理位点数，缩小位点规模时用最大余数法守恒总数。先对每箱已分型人数和次要等位基因计数的均值做随机取整。若目标样本量小于参考人数，先无放回抽取已分型的人数，再从已分型的等位基因中无放回抽取次要拷贝。一个参考单例被保留的概率等于目标人数除以参考人数。超过原样本量时，在保留参考计数的基础上按经验概率扩增。模型逐位点抽取计数，不重建同一批真实受试者的单倍型。
 
-频谱 bin 的位点库存可以精确相同，bin 内使用均值不能恢复每个原始位点。低 MAC 位点随 n 变小可能变成 MAC=0，MAF 和稀有资格也受整数化影响；不把这类位点强行变成 MAC≥2。完整缺失及单等位基因缺失都使用成熟的六状态格式保存，持久化整数计数在每帧回读时核对。
+每个被调用的样本贡献两个等位基因。新生成的 AN 始终为偶数，现有解码器仍能读取历史半缺失状态。抽样后按实际 MAC 和 AN 判定稀有资格，保留零计数位点。无可用的非恒定位点时终止，不写入根完成标志。
+
+### 个体缺失和局部 LD
+
+同一模拟个体跨染色体使用相同缺失倾向。程序按相对权重无放回选择缺失者，逐位点满足抽出的缺失总量。不会模拟测序批次或连续缺失区段。
+
+常见双等位 SNP 需满足 MAF ≥ 0.05 和 AN ≥ 1.98n。先在固定大小的候选窗口内重排符合条件的背景位点的频率箱、AN 和 MAC 组合，保留边际库存。随后让每个位点的两条人工单倍型依赖前一个合格 SNP。目标共现数在独立期望与给定边际下可行的最大或最小重叠之间插值，故不会为匹配 LD 修改 MAC。频率差和关联强度由距离分层频数决定。大于 2,500 bp 时逐渐衰减，超过 50,000 bp 重新独立抽样。未提供分布文件时采用人工近邻参数。
+
+该近邻模型不重建长程 LD、祖源或亲缘。稀有位点与低调用位点的相位仍独立生成。校准取自局部常见 SNP 时，应按距离分层比较邻近 r²，不能用全染色体相邻记录的总体平均值代替。
 
 ### 15 类 mask
 
@@ -219,11 +265,11 @@ coding 使用人工 stopgain、splice、missense、synonymous 及 frameshift Ind
 
 各 noncoding mask 由人工独立的注释原子构造。已发布 M 只能约束边际数量，不能恢复原始变异交集、同一变异属于多个基因的关系或 LD。其余物理位点作为人工背景保留，仍可进入 Single 的正常筛选。
 
-prepared 保存11个数值注释通道：`CADD`、`aPC.LocalDiversity`、`aPC.Epigenetics`，以及8个明确人工命名的 `Synthetic.Score01`–`Synthetic.Score08`。通道数量与参考计算配置一致，数值由人工分布生成，不匹配真实注释值或注释分布，也不复制额外数据库字段。人工类别与 QC 使用生产 selector 读取；数值注释是否参与加权沿用上面的 variant / SNV 规则。QC="PASS" 是合成标记，不代表执行真实遗传 QC。
+prepared 中的 11 个数值通道依次为 `CADD`、`aPC.LocalDiversity`、`aPC.Epigenetics` 和 `Synthetic.Score01` 至 `Synthetic.Score08`。种子、染色体和通道共同决定随机流，行号决定流内位置。提供分布校准时，按秩正态相关矩阵生成相关变量，再用各通道经验分位数转换到分值尺度。未提供时保留人工分值范围。所有行保持有限，非 SNV 的数值是占位值，未复现真实非 SNV 的注释缺失。只有 SNV 模式使用数值权重。QC 的 PASS 为人工标记。
 
 `mask_counts_exact` 只核对**已发布目标行**在生成样本轴上的稀有资格 M，`mask_audit` 逐项保存 `source_m`、`target_m`、`observed_rare_m` 及 `matched`。当前参考清单含233,589条已发布目标，目标匹配不表示全部运行时 mask 行数相同。推断出的未知类别可能有 M≥2，正常关联会另外输出；`inferred_mask_audit` 和 `additional_inferred_eligible_mask_rows` 单独记录这些类别。
 
-关联入口还会根据该列表型的有效样本、变异类型和 QC 重新筛选，所以生成审计不等于每个关联结果最终 M。改变 n、variant_scale 或缺失策略后，mask 数与 M 的偏离均应直接读取实际报告。
+缩减位点数时，1,024 行一组的人工坐标窗口分布于给定的染色体跨度内，窗口内保留原位点密度。位置严格递增，启动子区间、基因区间与因果位点均使用同一坐标规则。背景 SNV 按碱基替换频数生成，非 SNV 使用短插入占位。基因组分组仍按类别生成必要的人工 Indel。
 
 位置在给定跨度内分层随机采样，一层一个互异正整数；样本和基因采用人工前缀标签，等位基因为人工 SNV 或必要的 Indel。坐标不映射真实参考基因组。当前模型不重建真实 LD、亲缘、相位、重组史、跨 mask 交集和群体结构。
 
@@ -275,7 +321,10 @@ simulated_small/
 | `prepared_directory`, 各 `*_csv` | 完成目录与 CSV 路径；未选择的表型 CSV 为 None。 |
 | `binary_kwargs`, `continuous_kwargs` | 对应公开入口可直接接收的参数字典；未选择的类型为 None。 |
 | `chromosome_reports`, `mask_audit` | 各染色体位点数、频谱库存、MAC / AN、mask 目标与实际计数、时间和存储量；详细文件留私有。 |
-| `mask_counts_exact`, `frequency_counts_exact` | 已发布目标行的稀有资格 M 与频谱库存是否核对一致；mask 标志不覆盖未知类别的总行数。 |
+| `calibration.distribution` | 本次选择的模型、外部参数模块、人工模块及规范化参数 SHA-256。 |
+| `chromosome_reports[].generated_bin_*` | 0.14.0 起 `called_alleles`、`minor_ac`、`maf` 分别是箱内实际 AN、MAC、MAF 的均值，空箱记零。另存 `generated_bin_called_alleles_sum` 和 `generated_bin_minor_ac_sum`。逐位点分布须从已写出的帧重算。 |
+| `singleton_variants`、`linked_common_pairs` | 每条染色体的单例总数和经过相邻单倍型模型的常见位点对数。旧字段 `maf_rounding_*` 衡量箱均值相对输入频率的偏差，包含抽样误差。 |
+| `mask_counts_exact`, `frequency_counts_exact` | 已发布目标行的稀有资格 M 与来源分箱数量是否核对一致，后者不检验 LD、实际频率或个体分布；mask 标志不覆盖未知类别的总行数。 |
 | `preparation.mask_counts_exact_scope` | 明确记录 mask 完全匹配仅针对已发布目标行。 |
 | `chromosome_reports[].inferred_mask_audit`, `preparation.additional_inferred_eligible_mask_rows` | 未发布类别的人工推断 M、实际稀有 M，以及额外可能输出的合格 mask 行数。 |
 | `trait_reports`, `complete_covariate_samples` | 各列表型可用 / 缺失 / 病例 / 对照数，以及22列协变量均完整的人数。 |
@@ -332,6 +381,7 @@ run-WGS-continuous \
 generate_simulated_data \
   --output-directory work/simulated_reference \
   --calibration-profile /private/calibration/simulation_profile.json \
+  --distribution-profile /private/calibration/distributions.json \
   --phenotype-type binary --n-binary-traits 16 \
   --cpu-threads 2 --memory-limit-gib 8 --dry-run
 
@@ -343,6 +393,12 @@ generate_simulated_data \
 同一合成输入可固定输入 SHA、样本处理、零模型、权重及 mask，比较优化前后的 `−log10(P)`；应同时核查全部有限值与任一路径显著的并集。校准到已发布 MAF / M 分布提供的是接近目标负载的人工输入，不能将跨队列官方结果当作这些人工数据的数值真值。
 
 ## 7. 验证与 benchmark
+
+### 0.14.0 的验证范围
+
+将同一参考队列按连续区块分开，分别抽取 301 个区块用于拟合和评估。评估覆盖 22 条常染色体、308,224 个物理位点。沿用原始频谱分箱，提取真实的 10,000 人子样本，按相同分箱权重对照旧版和新版。单例位点数分别为 18,733、13,481 和 18,837.9，新版为十个种子均值。固定每个位点的 MAC 和 AN 后，897 对相邻常见 SNP 的平均剂量 r² 分别为 0.4528、0.00010、0.4732。个体缺失率标准差分别为 0.08652%、0.00643%、0.08227%。
+
+完整可评分 SNV 上 11 路数值注释的分位数平均绝对误差由 13.205 降至 0.215，55 对通道的 Spearman 相关平均绝对误差由 0.185 降至 0.038。该结果使用单独的分布校准文件，非 SNV 注释缺失、真实表型、跨队列泛化和关联检验功效未验证。以下 2026-10-16 的记录针对旧版的存储和接口。
 
 2026-10-16 的存储标准化修订在目标 GPU 计算节点完成 **307项CPU测试，全部通过，pytest计时57.89秒**。测试进程的 CPU affinity 为8，原生 BLAS 线程为2，CUDA设备不可见。覆盖六状态 / 整数计数、v1/v2 编码、损坏检测与旧断点恢复、空间不足保护、metadata、15类mask、prepared输入及两类公开入口契约。测试耗时不作为完整关联速度。[本轮匿名验证记录](../validation/storage_standard_20261016.anonymous.json)保存存储和实际GPU验证的范围。
 
@@ -416,6 +472,7 @@ payload减少64.19%。该对照中，SHA相同且未改变内容的样本轴文�
 
 | 日期 | 更新与验证范围 |
 | --- | --- |
+| 2026-12-13，0.14.0 | 加入二倍体抽样、局部常见 SNP 依赖、个体缺失倾向、相关数值注释和可选分布校准，统一缩放后的坐标与启动子区间。 |
 | 2026-10-16，存储标准化 | 无损row-delta帧与追加日志；统一最终 / 峰值 / 未压缩上界及实际块大小统计，增加dry_run；普通prepare清理已提交暂存并保留来源。307项CPU测试、真实帧有界重编码、参考n的8,192位点生成 / BED准备及两版各4种GPU入口通过；120份结果CSV解压字节相同。全参考规模未生成。 |
 | 2026-10-16，前一direct版 | 直接生成prepared；私有参考规模 / MAF与15类mask校准；11个人工数值注释通道，已发布 / 推断mask审计及SHA缓存修复。267项CPU测试与有界校准通过，当时GPU未运行；磁盘预留曾误标为输出估计，本版已更正。 |
 | 2026-10-16，历史PLINK版 | 提交 `9ae80ba` 采用原始PLINK和独立人工注释再准备；149项回归、4次小规模GPU入口及10万人输入准备记录仅适用于该实现。 |
