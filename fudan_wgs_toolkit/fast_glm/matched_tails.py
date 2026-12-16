@@ -12,6 +12,7 @@ import os
 from threading import BoundedSemaphore
 
 import numpy as np
+from scipy.linalg import eigvalsh
 from scipy.special import ndtr, stdtr
 
 from . import fast_tails, native_evd
@@ -39,8 +40,43 @@ def _helper_budget():
 _slots = _helper_budget()
 
 
-def _spectra(K, S):
+class EigenConvergenceError(np.linalg.LinAlgError):
+    """A finite weighted matrix failed both the primary and recovery solve."""
+
+
+def _convergence_failure(error):
+    # A negative INFO identifies an argument or allocation error in LAPACKE.
+    message = str(error).lower()
+    if message.startswith("lapacke_dsyevd returned info="):
+        return message.partition("=")[2].isdecimal() and int(message.partition("=")[2]) > 0
+    return "failed to converge" in message or "did not converge" in message
+
+
+def _retry_cpu(matrix):
+    """Retry one intact FP64 lower triangle with LAPACK's alternate driver."""
+    if not np.isfinite(matrix).all():
+        raise ValueError("nonfinite weighted covariance")
+    try:
+        values = eigvalsh(matrix, lower=True, overwrite_a=True, check_finite=False, driver="evr")
+    except np.linalg.LinAlgError as error:
+        if not _convergence_failure(error):
+            raise
+        raise EigenConvergenceError("weighted spectrum did not converge on CPU retry") from error
+    if values.shape != (len(matrix),):
+        raise ArithmeticError("incomplete weighted spectrum on CPU retry")
+    if not np.isfinite(values).all():
+        raise EigenConvergenceError("nonfinite weighted spectrum on CPU retry")
+    return values
+
+
+def _record(audit, key, count=1):
+    if audit is not None and count:
+        audit[key] = audit.get(key, 0) + count
+
+
+def _spectra(K, S, audit=None):
     spectra = np.empty_like(S.T, order="C")
+    retried = []
 
     def solve(first, stop):
         # Each worker reuses its own scratch matrix across weights.
@@ -49,7 +85,19 @@ def _spectra(K, S):
             w = S[:, j]
             np.multiply(K, w[:, None], out=tmp)
             tmp *= w
-            spectra[j] = native_evd.symmetric_eigenvalues(tmp)
+            try:
+                values = native_evd.symmetric_eigenvalues(tmp)
+            except np.linalg.LinAlgError as error:
+                if not _convergence_failure(error):
+                    raise
+                values = None
+            if values is None or not np.isfinite(values).all():
+                # DSYEVD may have destroyed its input even on failure.
+                np.multiply(K, w[:, None], out=tmp)
+                tmp *= w
+                values = _retry_cpu(tmp)
+                retried.append(j)
+            spectra[j] = values
 
     width = S.shape[1]
     if (len(K) >= _SPLIT_MIN and width >= 4 and K.nbytes <= _SPLIT_BYTES
@@ -66,18 +114,49 @@ def _spectra(K, S):
             _slots.release()
     else:
         solve(0, width)
+    _record(audit, "cpu_evd_retry", len(retried))
     return spectra
 
 
-def _cpu(K, B, S):
+def _cpu(K, B, S, audit=None):
     K = _numpy(K)
     if not np.isfinite(K).all():
         raise ValueError("nonfinite unscaled covariance")
     variance = np.einsum("ij,ij->j", B, K @ B)
-    return _spectra(K, S), variance, K.diagonal()
+    return _spectra(K, S, audit), variance, K.diagonal()
 
 
-def _gpu(K, B, S):
+def _gpu_spectra(matrices, audit=None):
+    """Isolate failed channels, preserving successful spectra and all zero modes."""
+    import torch
+
+    # A reduction checks every input without another full matrix allocation.
+    if not torch.isfinite(torch.stack(torch.aminmax(matrices))).all().item():
+        raise ValueError("nonfinite weighted covariance")
+    try:
+        values = torch.linalg.eigvalsh(matrices, UPLO="L").cpu().numpy()
+    except torch.linalg.LinAlgError as error:
+        if not _convergence_failure(error):
+            raise
+        values = None
+    if values is None and len(matrices) > 1:
+        # cuSOLVER reports only the first failed matrix. Keep all other
+        # weights on the device, including the ones after the failure.
+        _record(audit, "gpu_evd_split")
+        return np.concatenate([_gpu_spectra(row[None], audit) for row in matrices])
+    if values is None:
+        values = np.full(matrices.shape[:2], np.nan)
+    for j in np.flatnonzero(~np.isfinite(values).all(axis=1)):
+        # Copy the exact weighted matrix. Keep the source intact even when
+        # the fallback solver overwrites its Fortran-order scratch buffer.
+        matrix = matrices[j].T.contiguous().cpu().numpy().T
+        values[j] = _retry_cpu(matrix)
+        _record(audit, "gpu_evd_fallback")
+        del matrix
+    return values
+
+
+def _gpu(K, B, S, audit=None):
     import torch
 
     with torch.no_grad():
@@ -86,17 +165,17 @@ def _gpu(K, B, S):
         b = torch.as_tensor(B, device=device, dtype=torch.float64)
         s = torch.as_tensor(S.T, device=device, dtype=torch.float64).contiguous()
         variance = (b * (k @ b)).sum(0)
-        spectra = torch.empty_like(s)
+        spectra = np.empty(s.shape, dtype=np.float64)
         # Bound the materialized W K W stack to 512 MiB or a single matrix.
-        # cuSOLVER also needs workspace. No rank truncation or host fallback.
+        # cuSOLVER also needs workspace. No rank truncation.
         chunk = max(1, min(len(s), (512 << 20) // (8 * k.numel())))
         for j in range(0, len(s), chunk):
             w = s[j:j + chunk]
             tmp = k[None, :, :] * w[:, :, None]
             tmp.mul_(w[:, None, :])
-            spectra[j:j + len(w)] = torch.linalg.eigvalsh(tmp, UPLO="L")
+            spectra[j:j + len(w)] = _gpu_spectra(tmp, audit)
             del tmp
-        return spectra.cpu().numpy(), variance.cpu().numpy(), k.diagonal().cpu().numpy()
+        return spectra, variance.cpu().numpy(), k.diagonal().cpu().numpy()
 
 
 def _acat_v(U, diagonal, phi, df, ultra, A, pooled):
@@ -199,7 +278,7 @@ def continuous(U, K, phi, df, maf, n, anno, *, gpu=False, mode="reference",
     full = np.column_stack((B, B * ultra[:, None])) if mixed else B
     if not np.all(np.any(full > 0., axis=0)):
         raise ArithmeticError("empty annotation weight column in full or pooled burden")
-    eig, variance, diagonal = (_gpu if gpu else _cpu)(K, full, S)
+    eig, variance, diagonal = (_gpu if gpu else _cpu)(K, full, S, audit)
     if (not np.all(np.isfinite(variance) & (variance > 0.)) or not np.isfinite(eig).all()
             or not np.all(diagonal[~ultra] > 0.)):
         raise ArithmeticError("invalid projected variance or spectrum")

@@ -333,7 +333,7 @@ def end_binary(block,m,gg,pending,batch,mode="stable"):
     return out,dict(burden_setup_wait_s=ready-begin,remaining_gene_s=time.perf_counter()-begin,
                     spa_selected=int((values[:,:,:,5]<.05).sum()),spa_failed=int(values[:,:,:,6].sum()))
 
-def merge_genes(block,m,arr):
+def merge_genes(block,m,arr,*,unavailable=()):
     ns=2 if m.binary else 6
     cols=tails.BINARY_FIELDS if m.binary else tails.FIELDS
     names=[s.replace('WGS-','STAAR-') for s in cols]
@@ -342,11 +342,17 @@ def merge_genes(block,m,arr):
     out=arr.copy()
     extra={}; paired=0
     for i,j in enumerate(block.jobs):
-        if j['category']!='missense':continue
+        if j['category']!='missense' or i in unavailable:continue
         q=pairs.get((j['kind'],j['gene_name'],'disruptive_missense'))
         fun=tails.binary_missense if m.binary else tails.missense
         out[i]=fun(arr[i],None if q is None else arr[q])
         extra[i]=np.ones((m.t,ns)) if q is None else arr[q,:,:2*ns:2]
         paired+=int(q is not None)
-    require(np.isfinite(out).all() and out.min()>=0 and out.max()<=1,'invalid gene P')
+    valid=out
+    if unavailable:
+        keep=np.ones(len(out),dtype=bool)
+        keep[list(unavailable)]=False
+        require(np.isnan(out[~keep]).all(), 'skipped tests must be missing')
+        valid=out[keep]
+    require(not valid.size or (np.isfinite(valid).all() and valid.min()>=0 and valid.max()<=1),'invalid gene P')
     return out,names,extra,paired

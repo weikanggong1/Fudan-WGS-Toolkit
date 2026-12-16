@@ -92,7 +92,7 @@ def scan_both(block, continuous_model, binary_model, output):
         family, index = key
         out = Path(output) / family / f"part_{index:04d}"
         out.mkdir(parents=True, exist_ok=False)
-        counts = publish_genes(out, subset, model, merged, raw)
+        counts = publish_genes(out, subset, model, merged, raw, skipped=stats["skipped_indices"])
         print(f"{family} 第 {index} 块写出 {counts['omnibus']} 个主检验", flush=True)
 
     with GenePipeline(device=0, continuous_threads=8, binary_threads=3) as pipeline:
@@ -114,6 +114,14 @@ def scan_both(block, continuous_model, binary_model, output):
 
 `stats` 中的 `gpu_gram`、`gpu_masks` 和 `gpu_burden_masks` 分别记录 GPU 协方差、GPU 特征值分解及 GPU 负担构建的集合数。`tail_audit` 中的 `gpu_skat` 计数单位为表型与权重通道的组合，`gpu_skat_retry` 为回到原始算法的组合数。因检验类型不同，未执行的步骤可以没有相应字段。
 
+### 特征值不收敛时如何处理
+
+连续表型分析先按原策略计算完整的双精度特征值。GPU 批量求解不收敛时，程序逐个权重重新求解。单个矩阵仍不收敛或得到非有限特征值时，程序把这个加权矩阵原样交给 CPU 的 LAPACK EVR 驱动，使用相同的下三角和全部特征值。CPU 首次求解失败时也会用原始数据重建矩阵并换用 EVR。该流程不加扰动，不截断矩阵的秩。
+
+- `GenePipeline`、`GeneScanner` 和 `scan_genes` 都接受 `skip_unconverged`。默认值为 `False`，重试失败会抛出 `EigenConvergenceError`。设为 `True` 后，仅在有限矩阵重试仍失败时将对应集合和当前表型批次的检验值标为缺失。若破坏性错义集合失败，依赖它的合并错义检验也会标为缺失。输入异常、显存不足和其他运行错误会继续抛出。
+- `stats["unconverged"]` 记录连续表型中重试失败的集合下标。`stats["skipped_indices"]` 还包括受影响的合并检验，下标从当前分块的 0 开始。返回的概率数组以 NaN 表示这些行。`stats["tail_audit"]` 中的 `gpu_evd_split`、`gpu_evd_fallback` 和 `cpu_evd_retry` 分别记录 GPU 批次拆分、GPU 回退成功和 CPU 重试成功的次数。没有触发的计数可省略。
+- 写出时传入 `publish_genes(..., skipped=stats["skipped_indices"])`。CSV 保留原来的行顺序，缺失的概率写为 `NA`。返回的 `genes` 是集合总数，`omnibus` 是有效主检验数，`skipped_omnibus` 是跳过的主检验数，未跳过时该字段可省略。汇总显著性或计算相关系数时需剔除缺失值。
+
 ## 按染色体分配 GPU
 
 若每条染色体有独立的输入和输出，可用 `dispatch_chromosomes` 将染色体依次分配给空闲的工作进程。每张卡同时运行一条染色体，进程内部使用 `cuda:0`。同一染色体的多列表型由上面的 `scan_genes` 分批处理。
@@ -129,6 +137,7 @@ exit_codes = dispatch_chromosomes(
     chromosomes=range(1, 23),
     devices=[0, 1, 2],
     log_directory="logs",
+    continue_on_error=True,
 )
 ```
 
@@ -137,4 +146,6 @@ exit_codes = dispatch_chromosomes(
 - `devices` 为互不重复的 GPU 编号或 UUID 列表。每个子进程只看到分到的 GPU。
 - `log_directory` 为日志目录，标准输出和错误追加到各自的 `chrNN.log`。可选的 `on_event(event, device, chrom, code)` 接收启动和结束通知。启动时退出码为 `None`。
 
-成功时函数返回染色体编号到退出码的字典。如果子进程退出码非零，调度器暂停分配新染色体，等待其他在运行的染色体结束后抛出异常。续跑时由调用者校验已完成的输出，只将待处理的染色体传给调度器。
+- `continue_on_error` 默认值为 `False`，任一工作进程返回非零退出码后停止分配新任务。设为 `True` 时，空闲的 GPU 会继续运行其余染色体。两种模式都会等待正在执行的任务结束，并在有失败时以 `RuntimeError` 汇总失败的染色体及退出码。中断信号仍会终止子进程。
+
+全部成功时返回染色体编号到退出码的字典。续跑时由调用者校验已完成的输出，只将待处理的染色体传给调度器。

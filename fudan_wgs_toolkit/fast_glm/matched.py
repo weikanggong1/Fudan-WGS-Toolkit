@@ -112,7 +112,7 @@ def _dense_gram(g, j, features, t, *, retain_cuda=False):
     return gram, scores.T
 
 
-def _continuous(g, m, pool, cutoff, cache, progress):
+def _continuous(g, m, pool, cutoff, cache, progress, skip_unconverged=False):
     if "host" not in cache:
         cache["host"] = np.ascontiguousarray(np.column_stack((m.residual, m.Q)))
     f = cache["host"]
@@ -120,14 +120,24 @@ def _continuous(g, m, pool, cutoff, cache, progress):
     output = np.empty((len(groups), m.t, 14))
     raw = [None] * len(groups)
     scaled, totals = [], Counter()
+    failed = []
     gpu_masks = 0
 
     def solve(i, k, u, gpu):
         job = g.jobs[i]
         audit = {}
-        values, tests = matched_tails.continuous(
-            u, k, m.phi, m.n-m.p, g.maf[job["start"]:job["stop"]], m.n,
-            _phred(g, job), gpu=gpu, audit=audit, return_raw=True)
+        anno = _phred(g, job)
+        try:
+            values, tests = matched_tails.continuous(
+                u, k, m.phi, m.n-m.p, g.maf[job["start"]:job["stop"]], m.n,
+                anno, gpu=gpu, audit=audit, return_raw=True)
+        except matched_tails.EigenConvergenceError:
+            if not skip_unconverged:
+                raise
+            audit["unconverged"] = True
+            values = np.full((m.t, 14), np.nan)
+            width = 1 if anno is None else 1 + anno.shape[1]
+            tests = np.full((m.t, 6 * width), np.nan)
         if progress is not None:
             progress(1)
         return i, values, tests, audit
@@ -138,6 +148,8 @@ def _continuous(g, m, pool, cutoff, cache, progress):
 
     def collect(result):
         i, output[i], raw[i], audit = result
+        if audit.pop("unconverged", False):
+            failed.append(i)
         scaled.extend((i, t) for t in audit.pop("scaled_traits", ()))
         totals.update(audit)
 
@@ -169,6 +181,7 @@ def _continuous(g, m, pool, cutoff, cache, progress):
     for future in as_completed(pending):
         collect(future.result())
     return output, raw, dict(gpu_masks=gpu_masks, gpu_gram=dense_masks, scaled_pairs=sorted(scaled),
+                             unconverged=sorted(failed),
                              tail_audit=dict(totals), repaired=[], spa_failed=0)
 
 
@@ -314,7 +327,7 @@ class GeneScanner:
     """
 
     def __init__(self, model, *, threads=8, spa_batch=768, eigen_cpu_max=2048,
-                 gpu_burden=True, prefetch=5):
+                 gpu_burden=True, prefetch=5, skip_unconverged=False):
         require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0
                 and 1 <= prefetch <= 8, "invalid gene scan options")
         require(model.t > 0 and model.residual.shape == (model.n, model.t)
@@ -326,6 +339,8 @@ class GeneScanner:
         self.cutoff = eigen_cpu_max
         self.gpu_burden = gpu_burden
         self.prefetch = prefetch
+        require(type(skip_unconverged) is bool, "skip_unconverged must be boolean")
+        self.skip_unconverged = skip_unconverged
         self.pool = None
 
     def __enter__(self):
@@ -353,9 +368,22 @@ class GeneScanner:
             values, raw, stats = _binary(block, m, self.pool, self.batch, self.cache["gg"],
                                          self.gpu_burden, self.prefetch, progress)
         else:
-            values, raw, stats = _continuous(block, m, self.pool, self.cutoff, self.cache, progress)
-        merged = engine.merge_genes(block, m, values)
-        require(all(np.isfinite(v).all() and v.min() >= 0 and v.max() <= 1 for v in raw),
+            values, raw, stats = _continuous(block, m, self.pool, self.cutoff, self.cache, progress,
+                                              self.skip_unconverged)
+        skipped = set(stats.get("unconverged", ()))
+        if skipped:
+            # A combined missense test requires the original disruptive mask.
+            lost = {(j["kind"], j["gene_name"]) for j in (block.jobs[i] for i in skipped)
+                    if j["category"] == "disruptive_missense"}
+            for i, j in enumerate(block.jobs):
+                if j["category"] == "missense" and (j["kind"], j["gene_name"]) in lost:
+                    skipped.add(i)
+                    values[i].fill(np.nan)
+                    raw[i].fill(np.nan)
+        stats["skipped_indices"] = sorted(skipped)
+        merged = engine.merge_genes(block, m, values, unavailable=skipped)
+        require(all(np.isnan(v).all() if i in skipped else
+                    np.isfinite(v).all() and v.min() >= 0 and v.max() <= 1 for i, v in enumerate(raw)),
                 "invalid component probability")
         stats["compute_s"] = time.perf_counter() - start
         return merged, raw, stats
@@ -364,14 +392,16 @@ class GeneScanner:
 @torch.inference_mode()
 def scan_genes(block, X, Y, family, *, threads=8, model=None,
                spa_batch=768, eigen_cpu_max=2048, gpu_burden=True,
-               prefetch=5, progress=None):
+               prefetch=5, progress=None, skip_unconverged=False):
     """Scan an ordered mask block on the current device, without a single-site scan.
 
     Supply float64-compatible arrays X[N,P] including the intercept and Y[N,T]
     after imputation and any requested phenotype transformation. Alternatively
     pass X=Y=None and a model from fast_engine.fit on the exact same sample and
     trait axes. Return (model, merged, raw, stats), where merged[0] is ordered
-    [mask,trait,test]. Pass merged and raw to fast_io.publish_genes.
+    [mask,trait,test]. With skip_unconverged=True, exhausted eigensolver
+    retries yield NaN rows. Pass skipped=stats["skipped_indices"] to
+    fast_io.publish_genes to preserve these rows as explicit missing values.
     """
     require(family in ("continuous", "binary"), "unknown outcome family")
     require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0,
@@ -395,7 +425,8 @@ def scan_genes(block, X, Y, family, *, threads=8, model=None,
             _validate_block(block, model.n)
         fit_s = time.perf_counter()-start
         with GeneScanner(model, threads=threads, spa_batch=spa_batch, eigen_cpu_max=eigen_cpu_max,
-                         gpu_burden=gpu_burden, prefetch=prefetch) as worker:
+                         gpu_burden=gpu_burden, prefetch=prefetch,
+                         skip_unconverged=skip_unconverged) as worker:
             merged, raw, stats = worker.scan(block, progress=progress)
     stats.update(fit_s=fit_s, compute_s=time.perf_counter()-start)
     return model, merged, raw, stats

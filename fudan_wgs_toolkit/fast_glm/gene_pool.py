@@ -8,17 +8,23 @@ import subprocess
 import time
 
 
-def dispatch_chromosomes(command, chromosomes, devices, log_directory, *, on_event=None):
+def dispatch_chromosomes(command, chromosomes, devices, log_directory, *, on_event=None,
+                         continue_on_error=False):
     """Append one chromosome argument to command and set CUDA_VISIBLE_DEVICES.
 
     Each device is a physical ordinal or GPU UUID, as accepted by CUDA. The
     caller chooses input order and defines durable completion in the worker.
-    Log files are appended across attempts. A nonzero exit stops new
-    assignments and lets other in-flight chromosomes finish.
+    Log files are appended across attempts. By default, a nonzero worker
+    exit stops new assignments and lets in-flight chromosomes finish.
+    With continue_on_error=True, the remaining queue runs once on available
+    devices. Both modes raise RuntimeError listing failures after draining.
+    Supervisor errors and interruptions still abort the queue immediately.
     """
     command = tuple(map(os.fspath, command))
     order = tuple(chromosomes)
     devices = tuple(map(str, devices))
+    if not isinstance(continue_on_error, bool):
+        raise ValueError("continue_on_error must be a boolean")
     if not command or not order or any(type(c) is not int or not 1 <= c <= 22 for c in order):
         raise ValueError("supply a command and integer autosomes in [1, 22]")
     if len(set(order)) != len(order):
@@ -37,17 +43,18 @@ def dispatch_chromosomes(command, chromosomes, devices, log_directory, *, on_eve
             on_event(event, device, chrom, code)
 
     try:
-        failed = False
-        while running or (pending and not failed):
+        stop_assigning = False
+        while running or (pending and not stop_assigning):
             for device, (chrom, proc) in list(running.items()):
                 code = proc.poll()
                 if code is not None:
                     del running[device]
                     finished[chrom] = code
-                    failed |= code != 0
+                    if code != 0 and not continue_on_error:
+                        stop_assigning = True
                     report("finished", device, chrom, code)
             for device in devices:
-                if failed or not pending:
+                if stop_assigning or not pending:
                     break
                 if device in running:
                     continue

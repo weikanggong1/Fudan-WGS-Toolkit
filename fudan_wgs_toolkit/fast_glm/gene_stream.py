@@ -53,10 +53,12 @@ class GenePipeline:
     """
 
     def __init__(self, *, device=0, continuous_threads=8, binary_threads=3,
-                 eigen_cpu_max=2048, spa_batch=768, gpu_burden=True, prefetch=5):
+                 eigen_cpu_max=2048, spa_batch=768, gpu_burden=True, prefetch=5,
+                 skip_unconverged=False):
         self.device = device
         self.options = dict(eigen_cpu_max=eigen_cpu_max, spa_batch=spa_batch,
-                            gpu_burden=gpu_burden, prefetch=prefetch)
+                            gpu_burden=gpu_burden, prefetch=prefetch,
+                            skip_unconverged=skip_unconverged)
         self.threads = {"continuous": continuous_threads, "binary": binary_threads}
         self.active = False
 

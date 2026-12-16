@@ -40,8 +40,12 @@ def publish_single(root,block,m,arr,threads,save_csv):
         a.result()
     return dict(single_publish_s=time.perf_counter()-start,single_csv_bytes=size)
 
-def publish_genes(root,block,m,answer,raw=None):
+def publish_genes(root,block,m,answer,raw=None,*,skipped=()):
     arr,names,extra,paired=answer
+    missing=set(skipped)
+    if (missing != set(np.flatnonzero(np.isnan(arr).all(axis=(1,2)))) or
+            any(not np.isfinite(row).all() for i,row in enumerate(arr) if i not in missing)):
+        raise ValueError("gene probabilities and skipped mask indices disagree")
     sub=[f+'-Disruptive' for f in names[:4 if m.binary else 12:2]]
     columns=getattr(block,'annotation_names',()) if raw is not None else ()
     more=[f+'-'+c for f in names[:4 if m.binary else 12:2] for c in columns]
@@ -60,6 +64,9 @@ def publish_genes(root,block,m,answer,raw=None):
         w.writerow(['trait_index','job_id','kind','Gene name','Category','Chr','#SNV','cMAC',*names,*sub,*more])
         for t in range(m.t):
             for i,meta in enumerate(data):
+                if i in missing:
+                    w.writerow([t,*meta,*(["NA"]*(len(names)+len(sub)+len(more)))])
+                    continue
                 z=extra[i][t].tolist() if i in extra else ['']*len(sub)
                 annotations=['']*len(more)
                 if more and block.jobs[i]['kind']!='coding':
@@ -67,7 +74,11 @@ def publish_genes(root,block,m,answer,raw=None):
                     n+=len(annotations)
                 w.writerow([t,*meta,*arr[i,t].tolist(),*z,*annotations])
                 n+=len(names)+(len(sub) if i in extra else 0)
-    return dict(genes=len(block.jobs),pvalues=n,omnibus=m.t*len(block.jobs),paired_missense=paired,missense=len(extra))
+    counts=dict(genes=len(block.jobs),pvalues=n,omnibus=m.t*(len(block.jobs)-len(missing)),
+                paired_missense=paired,missense=len(extra))
+    if missing:
+        counts.update(skipped_omnibus=m.t*len(missing),skipped_indices=sorted(missing))
+    return counts
 
 def hashes(root,threads):
     paths=sorted(p for p in root.iterdir() if p.is_file())
