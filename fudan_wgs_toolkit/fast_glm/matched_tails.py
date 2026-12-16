@@ -7,11 +7,14 @@ products use CUDA when requested.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import os
+from threading import BoundedSemaphore
+
 import numpy as np
-from scipy.linalg import eigvalsh
 from scipy.special import ndtr, stdtr
 
-from . import fast_tails
+from . import fast_tails, native_evd
 from ..masks import association_weights
 
 
@@ -21,20 +24,57 @@ def _numpy(value):
     return np.asarray(value, dtype=np.float64)
 
 
+# Each channel helper needs one extra full FP64 matrix. A nonblocking
+# budget avoids creating a second large work queue behind the mask pool.
+_SPLIT_MIN = 3800
+_SPLIT_BYTES = 256 << 20
+
+
+def _helper_budget():
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    default = min(9, available // 2)
+    return BoundedSemaphore(int(os.environ.get("WGS_EVD_HELPERS", default)))
+
+
+_slots = _helper_budget()
+
+
+def _spectra(K, S):
+    spectra = np.empty_like(S.T, order="C")
+
+    def solve(first, stop):
+        # Each worker reuses its own scratch matrix across weights.
+        tmp = np.empty_like(K, order="F")
+        for j in range(first, stop):
+            w = S[:, j]
+            np.multiply(K, w[:, None], out=tmp)
+            tmp *= w
+            spectra[j] = native_evd.symmetric_eigenvalues(tmp)
+
+    width = S.shape[1]
+    if (len(K) >= _SPLIT_MIN and width >= 4 and K.nbytes <= _SPLIT_BYTES
+            and native_evd.backend().endswith("LAPACKE_dsyevd")
+            and _slots.acquire(blocking=False)):
+        try:
+            # This worker already belongs to the mask pool. Do not submit
+            # back into that pool and wait for a potentially occupied slot.
+            with ThreadPoolExecutor(max_workers=1) as helper:
+                other = helper.submit(solve, 0, width // 2)
+                solve(width // 2, width)
+                other.result()
+        finally:
+            _slots.release()
+    else:
+        solve(0, width)
+    return spectra
+
+
 def _cpu(K, B, S):
     K = _numpy(K)
     if not np.isfinite(K).all():
         raise ValueError("nonfinite unscaled covariance")
     variance = np.einsum("ij,ij->j", B, K @ B)
-    spectra = np.empty_like(S.T, order="C")
-    # One writable, Fortran-order matrix for each complete LAPACK solve.
-    # Never overwrite K, even for the unweighted Beta(1,1) column.
-    tmp = np.empty_like(K, order="F")
-    for j, w in enumerate(S.T):
-        np.multiply(K, w[:, None], out=tmp)
-        tmp *= w
-        spectra[j] = eigvalsh(tmp, lower=True, overwrite_a=True, check_finite=False, driver="evd")
-    return spectra, variance, K.diagonal()
+    return _spectra(K, S), variance, K.diagonal()
 
 
 def _gpu(K, B, S):
@@ -92,7 +132,7 @@ def _acat_v(U, diagonal, phi, df, ultra, A, pooled):
     return fast_tails._sf_cauchy(score)
 
 
-def _scaled_skat(q, eig, phi, mode, audit):
+def _scaled_skat(q, eig, phi, mode, audit, use_gpu=False):
     # All weight channels for one trait must use identical score units.
     # Only rescale a trait if a channel would lose its entire spectrum.
     floor = eig.max(axis=1).min()
@@ -111,6 +151,9 @@ def _scaled_skat(q, eig, phi, mode, audit):
             raise ArithmeticError("nonfinite rescaled SKAT inputs")
         if audit is not None:
             audit["scaled_traits"] = affected.tolist()
+    if mode == "reference" and use_gpu:
+        from .gpu_skat import skat
+        return skat(q, eig, phi, audit)
     # Cap spectrum replication in the iterative root solver. Every call
     # still includes every eigenvalue of each weight channel.
     step = max(1, (64 << 20) // eig.nbytes)
@@ -160,7 +203,7 @@ def continuous(U, K, phi, df, maf, n, anno, *, gpu=False, mode="reference",
     if (not np.all(np.isfinite(variance) & (variance > 0.)) or not np.isfinite(eig).all()
             or not np.all(diagonal[~ultra] > 0.)):
         raise ArithmeticError("invalid projected variance or spectrum")
-    skat = _scaled_skat((U * U) @ (S * S), eig, phi, mode, audit)
+    skat = _scaled_skat((U * U) @ (S * S), eig, phi, mode, audit, use_gpu=gpu)
     burden = 2. * ndtr(-np.abs(U @ full) / np.sqrt(phi[:, None] * variance))
     pooled = burden[:, B.shape[1]:] if mixed else burden
     acat = _acat_v(U, diagonal, phi, df, ultra, A, pooled)

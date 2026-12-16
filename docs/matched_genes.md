@@ -23,7 +23,7 @@ def run_group(block, covariates, phenotypes, output_directory, family):
             outcomes = np.asfortranarray(phenotypes[:, start:start+32], dtype=np.float64)
             model, merged, raw, stats = scan_genes(
                 block, design, outcomes, family, threads=8, spa_batch=768,
-                eigen_cpu_max=4400,
+                eigen_cpu_max=2048,
             )
             target = Path(output_directory) / f"batch_{start:04d}"
             target.mkdir(parents=True, exist_ok=False)
@@ -42,7 +42,11 @@ def run_group(block, covariates, phenotypes, output_directory, family):
 - `threads` 控制集合计算工作线程数，默认 8。每个计算进程使用当前 CUDA 设备。多卡运行时可在进程启动前分别设置 `CUDA_VISIBLE_DEVICES`。
 - `model` 默认为空。若多个变异块共享相同行顺序、设计矩阵和表型，可先调用 `fast_engine.fit(X, Y, family)`，其中 X 和 Y 均须为 float64，再调用 `scan_genes(block, None, None, family, model=model)`。模型不含样本标识，调用方必须核对样本和表型顺序。
 - `spa_batch` 是一次 SPA 最多处理的候选数，默认 768。实际批量会随显存余量缩小。
-- `eigen_cpu_max` 是连续表型优先在 CPU 做完整特征值分解的集合大小上限，默认 4400。较大集合在显存允许时使用 GPU，内存不足时应减小同时分析的表型批量。
+- `eigen_cpu_max` 是连续表型优先在 CPU 做完整特征值分解的集合大小上限，默认 2048。较大集合在显存允许时使用 GPU，内存不足时应减小同时分析的表型批量。
+
+- `gpu_burden` 默认为 True，二分类优先使用 CUDA 构建多权重负担。设为 False 保留 CPU 构建和 GPU 后续计算。
+- `prefetch` 控制预先准备的负担面板数，默认 5，范围 1 至 8。面板较大时可减小此值。
+- `progress` 默认 None。传入线程安全的回调可获取每次完成的集合数增量。
 
 ### 变异块字段
 
@@ -68,6 +72,47 @@ def run_group(block, covariates, phenotypes, output_directory, family):
 同一设计下的连续表型共享投影协方差和各权重的完整特征值。若某个表型在某个集合中至少有一组权重的全部特征值低于绝对阈值 10⁻⁸，将 SKAT 统计量和零模型方差乘以相同因子，通常使残差方差为 1。若未乘方差的谱仍低于阈值，则按该谱缩放。其余检验保留原单位。二分类仅对常规 P < 0.05 的候选运行 SPA，保留已收敛的一侧，只对失败的尾概率使用自适应括区求解。以上计算保留双精度。
 
 本机编译缓存默认为 `~/.cache/fudan-wgs-fast`，可用 `WGS_FAST_CACHE` 指向当前用户可写的独立目录。SPA 可另设 `WGS_SPA_CACHE`。同一 GPU 类型和源码可复用已编译的文件。算法参考 [STAAR](https://github.com/li-lab-genetics/STAAR) 与 [STAARpipeline](https://github.com/li-lab-genetics/STAARpipeline)。
+
+## 双流并行、进度与分块
+
+`GenePipeline` 在一张 GPU 上为连续和二分类表型各保留一条 CUDA 流。每条流重复使用当前批的模型矩阵。GPU 做稀疏负担构建、矩阵乘法、SPA、大集合特征值分解和大谱的 SKAT 二分。CPU 对多数小集合做稀疏协方差和特征值分解。两个写线程与后续计算重叠。计分、概率和特征值相关运算保留 FP64。
+
+```python
+from pathlib import Path
+
+from fudan_wgs_toolkit.fast_glm.fast_io import publish_genes
+from fudan_wgs_toolkit.fast_glm.gene_stream import GenePipeline, gene_chunks
+
+
+def scan_both(block, continuous_model, binary_model, output):
+    # 两个已拟合模型与 block 的样本顺序必须完全相同。
+    parts = list(gene_chunks(block, target=256))
+
+    def write(key, subset, model, merged, raw, stats):
+        family, index = key
+        out = Path(output) / family / f"part_{index:04d}"
+        out.mkdir(parents=True, exist_ok=False)
+        counts = publish_genes(out, subset, model, merged, raw)
+        print(f"{family} 第 {index} 块写出 {counts['omnibus']} 个主检验", flush=True)
+
+    with GenePipeline(device=0, continuous_threads=8, binary_threads=3) as pipeline:
+        for family, fitted in [("continuous", continuous_model), ("binary", binary_model)]:
+            work = [((family, index), part) for index, part in enumerate(parts)]
+            pipeline.submit(family, [(lambda m=fitted: m, work)], write)
+```
+
+- `gene_chunks(block, target)` 生成共享输入数组的分块视图。`target` 是期望集合数，默认 256。同一区域和基因的类别在同一块内完成，避免错义变异和破坏性错义变异在合并时分离。分块可以略超目标。
+- `GenePipeline` 的 `device` 为当前可见 GPU 的零起始序号。`continuous_threads`、`binary_threads` 分别是两组工作线程数，默认 8、3。`spa_batch`、`eigen_cpu_max`、`gpu_burden`、`prefetch` 与 `scan_genes` 相同。
+- `submit(family, batches, write, progress=None)` 接收一个表型家族和多个批次。每批为零参数模型加载函数与一组 `(key, block)`，返回可等待的 Future。键由调用者指定，需唯一标识任务。加载函数应返回本批的 `fast_engine.fit` 结果。在流水线退出前不要修改任何输入。
+- `write(key, block, model, merged, raw, stats)` 负责保存一块。退出上下文时会等待全部写出，工作线程或写线程出错会抛出异常。示例写入新目录。需要断点续跑时，调用者应在发布后保存校验和、输入绑定和完成标记，重新提交前逐块核验。
+- `progress(key, count)` 接收这次新完成的集合数。计数可以从多个线程并发到达，累计计数时需加锁。使用单批接口 `scan_genes` 时，回调只接收增量 `count`。
+- `GeneScanner(model, threads=8, ...)` 用于一组已拟合模型的串行分块。进入上下文后调用 `scan(block, progress=None)` 返回 `merged, raw, stats`。在外层将 BLAS 线程数设为 1 以避免嵌套并行。
+
+### 后端和精度
+
+`native_evd.backend()` 报告已检测的 LP64 OpenBLAS 接口。支持时直接调用 SciPy 所链接的 LAPACKE 接口，在求解期间释放 Python 解释器锁。无法确认兼容性时回到 SciPy。环境变量 `WGS_EVD_HELPERS` 控制多权重 CPU 大集合的额外线程数，设为 0 可关闭。GPU SKAT 只在参考模式的大谱上加速二分，边界值和不确定的浮点比较使用原求解器复算。每个二分类负担按原始变异列顺序在 GPU 汇总，避免原子加法改变顺序。
+
+`stats` 中的 `gpu_gram`、`gpu_masks` 和 `gpu_burden_masks` 分别记录 GPU 协方差、GPU 特征值分解及 GPU 负担构建的集合数。`tail_audit` 中的 `gpu_skat` 计数单位为表型与权重通道的组合，`gpu_skat_retry` 为回到原始算法的组合数。因检验类型不同，未执行的步骤可以没有相应字段。
 
 ## 按染色体分配 GPU
 

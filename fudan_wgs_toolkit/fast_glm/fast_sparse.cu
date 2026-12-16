@@ -68,3 +68,37 @@ extern "C" int scatter(const long long* p,const int* i,const unsigned char* s,co
     add_selected<<<k,256,0,st>>>(p,i,s,maf,sel,out,n);
     return int(cudaGetLastError());
 }
+
+// Stable order within a (mask, sample) segment is the original column order.
+// One warp owns that segment. No atomics or cross-block summation order changes.
+extern "C" __global__ void weighted_rows(
+    const int* keys, const long long* permutation, const int* columns,
+    const unsigned char* state, const double* maf, const int* offsets,
+    const int* widths, const double* weights, double* result, int n, int events) {
+    const int lane = threadIdx.x & 31;
+    const long long a = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (a >= events || (a && keys[a-1] == keys[a])) return;
+    const int key = keys[a];
+    const int width = widths[columns[permutation[a]]];
+    for (int z = lane; z < width; z += 32) {
+        double value = 0.;
+        for (long long b = a; b < events && keys[b] == key; ++b) {
+            const long long k = permutation[b];
+            const int v = columns[k];
+            const double dose = state[k] == 3 ? 2. * maf[v] : double(state[k]);
+            value += dose * weights[offsets[v] + z];
+        }
+        result[(long long)key + (long long)z*n] = value;
+    }
+}
+
+extern "C" int burden_panel(
+    const int* keys, const long long* permutation, const int* columns,
+    const unsigned char* state, const double* maf, const int* offsets,
+    const int* widths, const double* weights, double* result, int n, int events,
+    cudaStream_t stream) {
+    if (events < 1 || n < 1) return 1;
+    weighted_rows<<<1 + (events-1)/8,256,0,stream>>>(
+        keys,permutation,columns,state,maf,offsets,widths,weights,result,n,events);
+    return int(cudaGetLastError());
+}

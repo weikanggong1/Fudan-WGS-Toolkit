@@ -118,6 +118,7 @@ def lib(gpu=True):
     if gpu:
         h.accum.argtypes=[P]*9+[I]*6+[P]
         h.scatter.argtypes=[P]*6+[I]*2+[P]
+        h.burden_panel.argtypes=[P]*9+[I]*2+[P]
     else:
         h.cross_gram.argtypes=[I,I]+[P]*4+[I]+[P]*3
         h.burdens.argtypes=[I,I]+[P]*5

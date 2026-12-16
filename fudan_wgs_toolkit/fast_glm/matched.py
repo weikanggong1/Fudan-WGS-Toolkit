@@ -1,7 +1,7 @@
 """Independent, common-axis gene tests. No single-site scan or GRM."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 
@@ -77,19 +77,19 @@ def _dosages(g, a, b):
     return matrix
 
 
-def _dense_gram(g, j, features, t):
+def _dense_gram(g, j, features, t, *, retain_cuda=False):
     a, b = j["start"], j["stop"]
     m = b - a
     error = engine.lib(False).check_columns(g.n, m, *engine.gene_pointers(g, j)[:3])
     require(not error, "invalid sparse dosage column")
     # Avoid allocating the full N x M matrix for very large masks.
-    budget = min(12 << 30, int(.45 * _free_cuda()))
+    budget = min(35 << 30, int(.45 * _free_cuda()))
     if 8 * m * (g.n + 2*m) <= budget:
         dosage = _dosages(g, a, b)
         sums = dosage @ features
         cross = sums[:, t:]
         k = torch.addmm(dosage @ dosage.T, cross, cross.T, alpha=-1.)
-        return k.cpu().numpy(), sums[:, :t].T.cpu().numpy()
+        return (k if retain_cuda else k.cpu().numpy()), sums[:, :t].T.cpu().numpy()
     step = min(m, budget // (16 * (g.n + m)))
     require(step > 0, "insufficient CUDA memory for one dosage tile")
     gram = np.empty((m, m))
@@ -112,8 +112,10 @@ def _dense_gram(g, j, features, t):
     return gram, scores.T
 
 
-def _continuous(g, m, pool, cutoff):
-    f = np.ascontiguousarray(np.column_stack((m.residual, m.Q)))
+def _continuous(g, m, pool, cutoff, cache, progress):
+    if "host" not in cache:
+        cache["host"] = np.ascontiguousarray(np.column_stack((m.residual, m.Q)))
+    f = cache["host"]
     groups = sorted(range(len(g.jobs)), key=lambda i: -g.jobs[i]["m"])
     output = np.empty((len(groups), m.t, 14))
     raw = [None] * len(groups)
@@ -126,6 +128,8 @@ def _continuous(g, m, pool, cutoff):
         values, tests = matched_tails.continuous(
             u, k, m.phi, m.n-m.p, g.maf[job["start"]:job["stop"]], m.n,
             _phred(g, job), gpu=gpu, audit=audit, return_raw=True)
+        if progress is not None:
+            progress(1)
         return i, values, tests, audit
 
     def cpu(i):
@@ -145,22 +149,26 @@ def _continuous(g, m, pool, cutoff):
             large.append(i)
         else:
             pending.append(pool.submit(cpu, i))
-    features = None
+    dense_masks = 0
     for i in large:
         job = g.jobs[i]
+        gpu = job["m"] > cutoff and 5 * job["m"]**2 * 8 + (1 << 30) < .65 * _free_cuda()
         if _heavy(g, job):
-            if features is None:
-                features = torch.as_tensor(f, device="cuda")
-            k, u = _dense_gram(g, job, features, m.t)
+            if "device" not in cache:
+                cache["device"] = torch.as_tensor(f, device="cuda")
+            k, u = _dense_gram(g, job, cache["device"], m.t, retain_cuda=gpu)
+            dense_masks += 1
         else:
             k, u = engine.gram_cpu(g, job, f, m)
-        gpu = job["m"] > cutoff and 5 * k.nbytes + (1 << 30) < .8 * _free_cuda()
-        gpu_masks += int(gpu)
-        collect(solve(i, k, u, gpu))
+        if gpu:
+            gpu_masks += 1
+            collect(solve(i, k, u, True))
+        else:
+            pending.append(pool.submit(solve, i, k, u, False))
         del k, u
     for future in as_completed(pending):
         collect(future.result())
-    return output, raw, dict(gpu_masks=gpu_masks, scaled_pairs=sorted(scaled),
+    return output, raw, dict(gpu_masks=gpu_masks, gpu_gram=dense_masks, scaled_pairs=sorted(scaled),
                              tail_audit=dict(totals), repaired=[], spa_failed=0)
 
 
@@ -186,36 +194,96 @@ def _panels(g, limit):
     yield first, len(g.jobs)
 
 
-def _binary(g, m, pool, spa_batch):
-    gg = engine.gpu_fit(m, build_features=False)
+def _prepare_panel(g, first, stop):
+    """Only sparse arrays and column weights cross the PCIe link."""
+    a = g.jobs[first]["start"]
+    b = g.jobs[stop-1]["stop"]
+    rc = engine.lib(False).check_columns(g.n, b-a, *engine.gene_pointers(
+        g, {"start": a, "stop": b})[:3])
+    require(not rc, "invalid sparse burden input")
+    weights, sizes = [], []
+    widths = np.empty(b-a, dtype="<i4")
+    starts = np.empty_like(widths)
+    for job in g.jobs[first:stop]:
+        lo, hi = job["start"], job["stop"]
+        w = np.ascontiguousarray(association_weights(g.maf[lo:hi], _phred(g, job))["B"])
+        require(np.isfinite(w).all() and (w > 0.).any(axis=0).all(), "invalid burden weight")
+        starts[lo-a:hi-a] = sum(sizes)
+        widths[lo-a:hi-a] = w.shape[1]
+        sizes.append(w.shape[1])
+        weights.append(w.ravel())
+    offsets = np.cumsum(widths, dtype=np.int64)
+    require(offsets[-1] < 2**31 and g.n * sum(sizes) < 2**31, "burden panel too wide")
+    host = (starts, widths, (offsets-widths).astype("<i4"),
+            np.concatenate(weights).astype("<f8", copy=False))
+    return a, b, host, sizes
+
+
+def _cuda_burden(g, panel):
+    a, b, host, sizes = panel
+    lo, hi = int(g.ptr[a]), int(g.ptr[b])
+    count = hi-lo
+    require(0 < count < 2**31, "invalid burden event count")
+    starts, widths, offsets, weights, lengths, idx, state, maf = (
+        torch.as_tensor(arr, device="cuda") for arr in
+        (*host, np.diff(g.ptr[a:b+1]), g.idx[lo:hi], g.state[lo:hi], g.maf[a:b]))
+    columns = torch.repeat_interleave(torch.arange(b-a, dtype=torch.int32, device="cuda"),
+                                      lengths, output_size=count)
+    keys = torch.index_select(starts, 0, columns) * g.n + idx
+    keys, order = torch.sort(keys, stable=True)
+    result = torch.zeros((sum(sizes), g.n), device="cuda", dtype=torch.float64)
+    args = keys, order, columns, state, maf, offsets, widths, weights, result
+    rc = engine.lib().burden_panel(*(v.data_ptr() for v in args), g.n, count,
+                                   torch.cuda.current_stream().cuda_stream)
+    require(not rc, "CUDA sparse burden construction failed")
+    return result, sizes
+
+
+def _binary(g, m, pool, spa_batch, gg=None, gpu_burden=True, prefetch=5, progress=None):
+    if gg is None:
+        gg = engine.gpu_fit(m, build_features=False)
     free = _free_cuda()
     per_row = 8*g.n
-    width = max(2, min(384, (1 << 30) // per_row, free // (8 * per_row)))
+    width = max(2, min(384, (1 << 30) // per_row, free // (8 * per_row),
+                       (2**31-1)//g.n))
     batch = min(spa_batch, free // (6 * per_row), (2**31-1)//g.n)
     require(batch > 0, "insufficient CUDA memory for SPA")
     groups = iter(_panels(g, width))
+    pending = deque()
 
-    def submit():
-        bounds = next(groups, None)
-        if bounds is None:
-            return None
-        a, b = bounds
-        return a, [pool.submit(_burden, g, job) for job in g.jobs[a:b]]
+    def fill():
+        while len(pending) < prefetch:
+            bounds = next(groups, None)
+            if bounds is None:
+                break
+            a, b = bounds
+            events = int(g.ptr[g.jobs[b-1]["stop"]] - g.ptr[g.jobs[a]["start"]])
+            if gpu_burden and events < 2**31 and 64*events < free//4:
+                pending.append((a, b, pool.submit(_prepare_panel, g, a, b), None))
+            else:
+                # Bound dense host preparation, even for memory-limited devices.
+                pending.append((a, b, None, [pool.submit(_burden, g, j) for j in g.jobs[a:b]]))
+                break
 
     output = np.empty((len(g.jobs), m.t, 5))
     raw = [None] * len(g.jobs)
-    repaired, selected = [], 0
-    pending = submit()
-    while pending is not None:
-        first, workers = pending
-        pending = submit()
-        buf = [f.result() for f in workers]
-        sizes = [len(v) for v in buf]
-        panel = np.empty((sum(sizes), g.n), dtype=np.float64)
-        np.concatenate(buf, out=panel)
-        del workers, buf
-        x = torch.as_tensor(panel, device="cuda")
-        del panel
+    repaired, selected, accelerated = [], 0, 0
+    fill()
+    while pending:
+        first, end, prepared, workers = pending.popleft()
+        if prepared is not None:
+            x, sizes = _cuda_burden(g, prepared.result())
+            accelerated += end-first
+            del prepared
+        else:
+            buf = [f.result() for f in workers]
+            sizes = [len(v) for v in buf]
+            panel = np.empty((sum(sizes), g.n), dtype=np.float64)
+            np.concatenate(buf, out=panel)
+            del workers, buf
+            x = torch.as_tensor(panel, device="cuda")
+            del panel
+        fill()
         core = torch.cat((x @ gg.y, x @ gg.wx, x.square() @ gg.W), dim=1)
         stats = engine.single_batch(x, m, gg, core, batch=batch,
                                     kind="burden", mode="matched").cpu().numpy()
@@ -232,13 +300,71 @@ def _binary(g, m, pool, spa_batch):
             raw[i] = rows[:, :, 4].T.copy()
             output[i] = matched_tails.binary_combine(raw[i])
             pos += count
-    return output, raw, dict(spa_selected=selected, spa_recovered=len(repaired),
+        if progress is not None:
+            progress(end-first)
+    return output, raw, dict(gpu_burden_masks=accelerated, spa_selected=selected, spa_recovered=len(repaired),
                              repaired=repaired, spa_failed=0, scaled_pairs=[])
+
+
+class GeneScanner:
+    """Reuse one fitted model and one worker pool over ordered mask chunks.
+
+    Construct and use in one thread and CUDA stream. The caller of this
+    lower-level interface sets BLAS thread limits once around all streams.
+    """
+
+    def __init__(self, model, *, threads=8, spa_batch=768, eigen_cpu_max=2048,
+                 gpu_burden=True, prefetch=5):
+        require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0
+                and 1 <= prefetch <= 8, "invalid gene scan options")
+        require(model.t > 0 and model.residual.shape == (model.n, model.t)
+                and model.Q.shape == (model.n, model.p)
+                and model.residual.dtype == model.Q.dtype == np.float64, "invalid prefit model")
+        self.model = model
+        self.threads = threads
+        self.batch = spa_batch
+        self.cutoff = eigen_cpu_max
+        self.gpu_burden = gpu_burden
+        self.prefetch = prefetch
+        self.pool = None
+
+    def __enter__(self):
+        require(self.pool is None, "scanner is already active")
+        engine.lib(False)
+        self.cache = {}
+        self.pool = ThreadPoolExecutor(max_workers=self.threads)
+        return self
+
+    def __exit__(self, *exc):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.cache.clear()
+        self.pool = None
+
+    @torch.inference_mode()
+    def scan(self, block, *, progress=None):
+        """Return merged tests, raw tests and audit fields in input order."""
+        start = time.perf_counter()
+        require(self.pool is not None, "use GeneScanner as a context manager")
+        m = self.model
+        _validate_block(block, m.n)
+        if m.binary:
+            if "gg" not in self.cache:
+                self.cache["gg"] = engine.gpu_fit(m, build_features=False)
+            values, raw, stats = _binary(block, m, self.pool, self.batch, self.cache["gg"],
+                                         self.gpu_burden, self.prefetch, progress)
+        else:
+            values, raw, stats = _continuous(block, m, self.pool, self.cutoff, self.cache, progress)
+        merged = engine.merge_genes(block, m, values)
+        require(all(np.isfinite(v).all() and v.min() >= 0 and v.max() <= 1 for v in raw),
+                "invalid component probability")
+        stats["compute_s"] = time.perf_counter() - start
+        return merged, raw, stats
 
 
 @torch.inference_mode()
 def scan_genes(block, X, Y, family, *, threads=8, model=None,
-               spa_batch=768, eigen_cpu_max=4400):
+               spa_batch=768, eigen_cpu_max=2048, gpu_burden=True,
+               prefetch=5, progress=None):
     """Scan an ordered mask block on the current device, without a single-site scan.
 
     Supply float64-compatible arrays X[N,P] including the intercept and Y[N,T]
@@ -268,14 +394,8 @@ def scan_genes(block, X, Y, family, *, threads=8, model=None,
                     and model.residual.dtype == model.Q.dtype == np.float64, "invalid prefit model")
             _validate_block(block, model.n)
         fit_s = time.perf_counter()-start
-        engine.lib(False)
-        with ThreadPoolExecutor(max_workers=threads) as pool:
-            if model.binary:
-                values, raw, stats = _binary(block, model, pool, spa_batch)
-            else:
-                values, raw, stats = _continuous(block, model, pool, eigen_cpu_max)
-        merged = engine.merge_genes(block, model, values)
-        require(all(np.isfinite(v).all() and v.min() >= 0 and v.max() <= 1 for v in raw),
-                "invalid component probability")
+        with GeneScanner(model, threads=threads, spa_batch=spa_batch, eigen_cpu_max=eigen_cpu_max,
+                         gpu_burden=gpu_burden, prefetch=prefetch) as worker:
+            merged, raw, stats = worker.scan(block, progress=progress)
     stats.update(fit_s=fit_s, compute_s=time.perf_counter()-start)
     return model, merged, raw, stats
