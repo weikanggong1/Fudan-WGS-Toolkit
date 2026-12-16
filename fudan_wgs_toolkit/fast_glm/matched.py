@@ -1,0 +1,281 @@
+"""Independent, common-axis gene tests. No single-site scan or GRM."""
+from __future__ import annotations
+
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+
+import numpy as np
+from threadpoolctl import threadpool_limits
+import torch
+
+from ..masks import association_weights
+from . import fast_engine as engine, matched_tails
+from .fast_engine import require
+
+
+def _validate_block(block, n):
+    """Validate before passing any host pointers to native code."""
+    require(0 < n < 2**31 - 512 and block.n == n, "sample axis mismatch")
+    size = block.m
+    require(0 < size < 2**31 and block.jobs, "expected a nonempty gene block")
+    for key, dtype, length in (("ptr", "<i8", size+1), ("idx", "<i4", len(block.state)),
+                               ("state", "u1", len(block.idx)), ("maf", "<f8", size)):
+        x = getattr(block, key)
+        require(x.dtype == dtype and x.flags.c_contiguous and x.flags.aligned
+                and x.shape == (length,), "invalid CSC array: " + key)
+    require(block.ptr[0] == 0 and block.ptr[-1] == len(block.idx)
+            and np.all(block.ptr[1:] > block.ptr[:-1]), "invalid CSC pointers")
+    require(np.all((block.maf > 0.) & (block.maf < .01)), "expected rare alleles")
+    names = getattr(block, "annotation_names", ())
+    anno = getattr(block, "anno", None)
+    require(len(set(names)) == len(names) and all(isinstance(x, str) and x for x in names)
+            and ((anno is None and not len(names)) or
+                 (anno is not None and anno.shape == (size, len(names)))),
+            "annotation matrix and column names differ")
+    pos = 0
+    for j in block.jobs:
+        stop = j["stop"]
+        require(j["kind"] in ("coding", "noncoding", "ncrna")
+                and j["start"] == pos and pos + 2 <= stop <= size
+                and stop - pos == j["m"], "invalid gene interval")
+        pos = stop
+    require(pos == size, "incomplete gene axis")
+
+
+def _phred(g, j):
+    if j["kind"] == "coding" or getattr(g, "anno", None) is None:
+        return None
+    phred = g.anno[j["start"]:j["stop"]]
+    require(np.all(phred >= 0.), "negative or missing PHRED weight")
+    return phred
+
+
+def _free_cuda():
+    free, _ = torch.cuda.mem_get_info()
+    return free + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+
+
+def _heavy(g, j):
+    nnz = int(g.ptr[j["stop"]] - g.ptr[j["start"]])
+    return nnz > 2_500_000 and nnz * j["m"] > 180_000_000
+
+
+def _dosages(g, a, b):
+    """Build one bounded row tile of the transposed, imputed matrix."""
+    matrix = torch.zeros((b-a, g.n), dtype=torch.float64, device="cuda")
+    for first in range(a, b, 512):
+        end = min(b, first + 512)
+        lo, hi = int(g.ptr[first]), int(g.ptr[end])
+        args = tuple(torch.as_tensor(v, device="cuda") for v in
+                     (g.ptr[first:end+1] - lo, g.idx[lo:hi], g.state[lo:hi], g.maf[first:end]))
+        rows = torch.arange(end-first, dtype=torch.int64, device="cuda")
+        view = matrix[first-a:end-a]
+        rc = engine.lib().scatter(*(v.data_ptr() for v in (*args, rows, view)), len(rows),
+                                  g.n, torch.cuda.current_stream().cuda_stream)
+        require(not rc, "CUDA dosage reconstruction failed")
+    return matrix
+
+
+def _dense_gram(g, j, features, t):
+    a, b = j["start"], j["stop"]
+    m = b - a
+    error = engine.lib(False).check_columns(g.n, m, *engine.gene_pointers(g, j)[:3])
+    require(not error, "invalid sparse dosage column")
+    # Avoid allocating the full N x M matrix for very large masks.
+    budget = min(12 << 30, int(.45 * _free_cuda()))
+    if 8 * m * (g.n + 2*m) <= budget:
+        dosage = _dosages(g, a, b)
+        sums = dosage @ features
+        cross = sums[:, t:]
+        k = torch.addmm(dosage @ dosage.T, cross, cross.T, alpha=-1.)
+        return k.cpu().numpy(), sums[:, :t].T.cpu().numpy()
+    step = min(m, budget // (16 * (g.n + m)))
+    require(step > 0, "insufficient CUDA memory for one dosage tile")
+    gram = np.empty((m, m))
+    scores = np.empty((m, t))
+    for start in range(0, m, step):
+        end = min(m, start + step)
+        x = _dosages(g, a + start, a + end)
+        sums = x @ features
+        scores[start:end] = sums[:, :t].cpu().numpy()
+        for first in range(0, end, step):
+            last = min(end, first + step)
+            y = x if first == start else _dosages(g, a + first, a + last)
+            cross = sums[:, t:] if first == start else y @ features[:, t:]
+            tile = torch.addmm(x @ y.T, sums[:, t:], cross.T, alpha=-1.)
+            gram[start:end, first:last] = tile.cpu().numpy()
+            if first != start:
+                gram[first:last, start:end] = gram[start:end, first:last].T
+            del y, tile
+        del x
+    return gram, scores.T
+
+
+def _continuous(g, m, pool, cutoff):
+    f = np.ascontiguousarray(np.column_stack((m.residual, m.Q)))
+    groups = sorted(range(len(g.jobs)), key=lambda i: -g.jobs[i]["m"])
+    output = np.empty((len(groups), m.t, 14))
+    raw = [None] * len(groups)
+    scaled, totals = [], Counter()
+    gpu_masks = 0
+
+    def solve(i, k, u, gpu):
+        job = g.jobs[i]
+        audit = {}
+        values, tests = matched_tails.continuous(
+            u, k, m.phi, m.n-m.p, g.maf[job["start"]:job["stop"]], m.n,
+            _phred(g, job), gpu=gpu, audit=audit, return_raw=True)
+        return i, values, tests, audit
+
+    def cpu(i):
+        k, u = engine.gram_cpu(g, g.jobs[i], f, m)
+        return solve(i, k, u, False)
+
+    def collect(result):
+        i, output[i], raw[i], audit = result
+        scaled.extend((i, t) for t in audit.pop("scaled_traits", ()))
+        totals.update(audit)
+
+    # CPU workers return just probabilities. Large Gram matrices are always
+    # consumed before building the next one on the selected CUDA stream.
+    pending, large = [], []
+    for i in groups:
+        if g.jobs[i]["m"] > cutoff or _heavy(g, g.jobs[i]):
+            large.append(i)
+        else:
+            pending.append(pool.submit(cpu, i))
+    features = None
+    for i in large:
+        job = g.jobs[i]
+        if _heavy(g, job):
+            if features is None:
+                features = torch.as_tensor(f, device="cuda")
+            k, u = _dense_gram(g, job, features, m.t)
+        else:
+            k, u = engine.gram_cpu(g, job, f, m)
+        gpu = job["m"] > cutoff and 5 * k.nbytes + (1 << 30) < .8 * _free_cuda()
+        gpu_masks += int(gpu)
+        collect(solve(i, k, u, gpu))
+        del k, u
+    for future in as_completed(pending):
+        collect(future.result())
+    return output, raw, dict(gpu_masks=gpu_masks, scaled_pairs=sorted(scaled),
+                             tail_audit=dict(totals), repaired=[], spa_failed=0)
+
+
+def _burden(g, job):
+    maf = g.maf[job["start"]:job["stop"]]
+    w = np.ascontiguousarray(association_weights(maf, _phred(g, job))["B"])
+    require(np.isfinite(w).all() and (w > 0.).any(axis=0).all(), "invalid burden weights")
+    out = np.empty((g.n, w.shape[1]), dtype=np.float64)
+    rc = engine.lib(False).weighted_burdens(g.n, len(w), w.shape[1],
+        *engine.gene_pointers(g, job), w.ctypes.data, out.ctypes.data)
+    require(not rc, "invalid sparse burden input")
+    return out.T
+
+
+def _panels(g, limit):
+    first = width = 0
+    for i, job in enumerate(g.jobs):
+        count = 2 if job["kind"] == "coding" else 2 * (1 + len(getattr(g, "annotation_names", ())))
+        if i > first and width + count > limit:
+            yield first, i
+            first, width = i, 0
+        width += count
+    yield first, len(g.jobs)
+
+
+def _binary(g, m, pool, spa_batch):
+    gg = engine.gpu_fit(m, build_features=False)
+    free = _free_cuda()
+    per_row = 8*g.n
+    width = max(2, min(384, (1 << 30) // per_row, free // (8 * per_row)))
+    batch = min(spa_batch, free // (6 * per_row), (2**31-1)//g.n)
+    require(batch > 0, "insufficient CUDA memory for SPA")
+    groups = iter(_panels(g, width))
+
+    def submit():
+        bounds = next(groups, None)
+        if bounds is None:
+            return None
+        a, b = bounds
+        return a, [pool.submit(_burden, g, job) for job in g.jobs[a:b]]
+
+    output = np.empty((len(g.jobs), m.t, 5))
+    raw = [None] * len(g.jobs)
+    repaired, selected = [], 0
+    pending = submit()
+    while pending is not None:
+        first, workers = pending
+        pending = submit()
+        buf = [f.result() for f in workers]
+        sizes = [len(v) for v in buf]
+        panel = np.empty((sum(sizes), g.n), dtype=np.float64)
+        np.concatenate(buf, out=panel)
+        del workers, buf
+        x = torch.as_tensor(panel, device="cuda")
+        del panel
+        core = torch.cat((x @ gg.y, x @ gg.wx, x.square() @ gg.W), dim=1)
+        stats = engine.single_batch(x, m, gg, core, batch=batch,
+                                    kind="burden", mode="matched").cpu().numpy()
+        del x, core
+        if np.any(stats[:, :, 6]):
+            raise ArithmeticError("unresolved burden SPA after adaptive bracketing")
+        require(np.isfinite(stats).all(), "nonfinite burden result")
+        selected += int((stats[:, :, 5] < .05).sum())
+        pos = 0
+        for i, count in enumerate(sizes, first):
+            rows = stats[pos:pos+count]
+            repaired.extend((i, int(channel), int(trait))
+                            for channel, trait in np.argwhere(rows[:, :, 7] > 0.))
+            raw[i] = rows[:, :, 4].T.copy()
+            output[i] = matched_tails.binary_combine(raw[i])
+            pos += count
+    return output, raw, dict(spa_selected=selected, spa_recovered=len(repaired),
+                             repaired=repaired, spa_failed=0, scaled_pairs=[])
+
+
+@torch.inference_mode()
+def scan_genes(block, X, Y, family, *, threads=8, model=None,
+               spa_batch=768, eigen_cpu_max=4400):
+    """Scan an ordered mask block on the current device, without a single-site scan.
+
+    Supply float64-compatible arrays X[N,P] including the intercept and Y[N,T]
+    after imputation and any requested phenotype transformation. Alternatively
+    pass X=Y=None and a model from fast_engine.fit on the exact same sample and
+    trait axes. Return (model, merged, raw, stats), where merged[0] is ordered
+    [mask,trait,test]. Pass merged and raw to fast_io.publish_genes.
+    """
+    require(family in ("continuous", "binary"), "unknown outcome family")
+    require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0,
+            "invalid thread count, SPA batch size or eigensolver threshold")
+    start = time.perf_counter()
+    with threadpool_limits(1):
+        if model is None:
+            x = np.asarray(X, dtype=np.float64)
+            y = np.asarray(Y, dtype=np.float64)
+            require(x.ndim == y.ndim == 2 and len(x) == len(y) > x.shape[1]+1
+                    and x.shape[1] > 0 and y.shape[1] > 0 and np.all(x[:, 0] == 1.)
+                    and np.isfinite(x).all() and np.isfinite(y).all(), "invalid design matrices")
+            _validate_block(block, len(x))
+            model = engine.fit(x, y, family)
+        else:
+            require(X is None and Y is None, "supply design matrices or a prefit model")
+            require(model.binary == (family == "binary") and model.t > 0
+                    and model.residual.shape == (model.n, model.t)
+                    and model.Q.shape == (model.n, model.p)
+                    and model.residual.dtype == model.Q.dtype == np.float64, "invalid prefit model")
+            _validate_block(block, model.n)
+        fit_s = time.perf_counter()-start
+        engine.lib(False)
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            if model.binary:
+                values, raw, stats = _binary(block, model, pool, spa_batch)
+            else:
+                values, raw, stats = _continuous(block, model, pool, eigen_cpu_max)
+        merged = engine.merge_genes(block, model, values)
+        require(all(np.isfinite(v).all() and v.min() >= 0 and v.max() <= 1 for v in raw),
+                "invalid component probability")
+    stats.update(fit_s=fit_s, compute_s=time.perf_counter()-start)
+    return model, merged, raw, stats

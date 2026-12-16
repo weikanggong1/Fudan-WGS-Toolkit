@@ -121,9 +121,11 @@ def lib(gpu=True):
     else:
         h.cross_gram.argtypes=[I,I]+[P]*4+[I]+[P]*3
         h.burdens.argtypes=[I,I]+[P]*5
+        h.weighted_burdens.argtypes=[I]*3+[P]*6
+        h.check_columns.argtypes=[I,I]+[P]*3
     return h
 
-def gpu_fit(m):
+def gpu_fit(m, *, build_features=True):
     q=torch.as_tensor(m.Q,device='cuda')
     y=torch.as_tensor(m.residual,device='cuda')
     if m.binary:
@@ -134,7 +136,7 @@ def gpu_fit(m):
     else:
         W=torch.ones((m.n,1),dtype=q.dtype,device='cuda')
         wx=q;mu=cov=None
-    feat=torch.cat((y,wx,W),dim=1).contiguous()
+    feat=torch.cat((y,wx,W),dim=1).contiguous() if build_features else None
     return SimpleNamespace(feat=feat,cov=cov,mu=mu,qt=q.T.contiguous(),phi=torch.as_tensor(m.phi,device='cuda'),wx=wx,W=W,y=y)
 
 def sparse_stats(block,a,b,gg,unit=2048):
@@ -171,6 +173,7 @@ def single_batch(g,m,gg,raw,batch=2048,kind='single',mode='stable'):
     norm=torch.special.erfc(torch.abs(S/se)*math.sqrt(.5))
     out=norm.clone()
     failed=torch.zeros_like(out,dtype=torch.bool)
+    repaired=torch.zeros_like(failed) if mode=="matched" else None
     if m.binary:
         variants,traits=torch.where(norm<.05)
         for k in range(0,len(variants),batch):
@@ -183,11 +186,17 @@ def single_batch(g,m,gg,raw,batch=2048,kind='single',mode='stable'):
                 require(status==0,'sparse scatter launch failed')
             else:
                 projected.add_(g.index_select(0,rows))
-            sp,err=spa_selected(projected,gg.mu,S[rows,cols].contiguous(),cols,kind=kind,mode=mode)
+            result=spa_selected(projected,gg.mu,S[rows,cols].contiguous(),cols,kind=kind,mode=mode)
+            sp,err=result[:2]
+            if repaired is not None:
+                repaired[rows,cols]=result[2]
             del projected
             out[rows,cols]=sp
             failed[rows,cols]=err
-    return torch.stack((S,se,S/V,se.reciprocal(),out,norm,failed.to(S.dtype)),dim=-1)
+    fields=(S,se,S/V,se.reciprocal(),out,norm,failed.to(S.dtype))
+    if repaired is not None:
+        fields += (repaired.to(S.dtype),)
+    return torch.stack(fields,dim=-1)
 
 def single_scan(block,m,gg,step=16384,batch=2048,count=None,mode="stable"):
     n=min(block.m,count) if count else block.m

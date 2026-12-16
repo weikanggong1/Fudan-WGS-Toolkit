@@ -3,8 +3,6 @@ import os, csv, gzip, json, time, hashlib
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
-import pyarrow as pa
-import pyarrow.csv as pacsv
 
 def digest(p):
     h=hashlib.sha256()
@@ -13,6 +11,8 @@ def digest(p):
     return h.hexdigest()
 
 def publish_single(root,block,m,arr,threads,save_csv):
+    import pyarrow as pa
+    import pyarrow.csv as pacsv
     start=time.perf_counter()
     np.save(root/'single.npy',arr,allow_pickle=False)
     ref,alt=block.alleles
@@ -40,9 +40,16 @@ def publish_single(root,block,m,arr,threads,save_csv):
         a.result()
     return dict(single_publish_s=time.perf_counter()-start,single_csv_bytes=size)
 
-def publish_genes(root,block,m,answer):
+def publish_genes(root,block,m,answer,raw=None):
     arr,names,extra,paired=answer
     sub=[f+'-Disruptive' for f in names[:4 if m.binary else 12:2]]
+    columns=getattr(block,'annotation_names',()) if raw is not None else ()
+    more=[f+'-'+c for f in names[:4 if m.binary else 12:2] for c in columns]
+    if raw is not None:
+        for j,values in zip(block.jobs,raw,strict=True):
+            width=len(sub)+(0 if j['kind']=='coding' else len(more))
+            if values.shape!=(m.t,width):
+                raise ValueError("annotation output does not match the mask and channel names")
     data=[];n=0
     for i,j in enumerate(block.jobs):
         a,b=j['start'],j['stop']
@@ -50,11 +57,15 @@ def publish_genes(root,block,m,answer):
                      2.*m.n*float(block.maf[a:b].sum())])
     with gzip.open(root/'genes.csv.gz','wt',encoding='utf-8',newline='',compresslevel=1) as f:
         w=csv.writer(f)
-        w.writerow(['trait_index','job_id','kind','Gene name','Category','Chr','#SNV','cMAC',*names,*sub])
+        w.writerow(['trait_index','job_id','kind','Gene name','Category','Chr','#SNV','cMAC',*names,*sub,*more])
         for t in range(m.t):
             for i,meta in enumerate(data):
                 z=extra[i][t].tolist() if i in extra else ['']*len(sub)
-                w.writerow([t,*meta,*arr[i,t].tolist(),*z])
+                annotations=['']*len(more)
+                if more and block.jobs[i]['kind']!='coding':
+                    annotations=raw[i][t].reshape(len(sub),-1)[:,1:].ravel().tolist()
+                    n+=len(annotations)
+                w.writerow([t,*meta,*arr[i,t].tolist(),*z,*annotations])
                 n+=len(names)+(len(sub) if i in extra else 0)
     return dict(genes=len(block.jobs),pvalues=n,omnibus=m.t*len(block.jobs),paired_missense=paired,missense=len(extra))
 

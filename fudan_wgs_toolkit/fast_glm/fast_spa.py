@@ -20,20 +20,25 @@ MAX_ITER = 1000
 
 
 @lru_cache(None)
-def _compiled(device_index, legacy=False):
+def _compiled(device_index, legacy=False, *, matched=False, rescue=False):
     src = Path(__file__).resolve().with_suffix(".cu")
+    if rescue:
+        src = src.with_name("spa_rescue.cu")
     path = Path(os.getenv("WGS_SPA_CACHE", os.getenv("WGS_FAST_CACHE", Path.home()/".cache"/"fudan-wgs-fast"))).resolve()
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     arch = "sm_%d%d" % torch.cuda.get_device_capability(device_index)
     key = hashlib.sha256(src.read_bytes()).hexdigest()[:20]
     if legacy:
         key += "_legacy"
+    if matched:
+        key += "_matched"
     target = path / f"staar_{arch}_{key}.so"
     if not target.is_file():
         with tempfile.TemporaryDirectory(dir=path) as directory:
             tmp = Path(directory) / "kernel.so"
             subprocess.run(["nvcc", "-O3", "--shared", "--std=c++17",
                             *(["-DSTAAR_LEGACY_OVERFLOW"] if legacy else []),
+                            *(["-DSTAAR_MONOTONE"] if matched else []),
                             "-arch="+arch, "-Xcompiler=-fPIC", str(src),
                             "-o", str(tmp)], check=True,
                            env={**os.environ, "TMPDIR": directory})
@@ -42,6 +47,29 @@ def _compiled(device_index, legacy=False):
     launch.argtypes = [ctypes.c_void_p]*5 + [ctypes.c_int]*4 + [ctypes.c_void_p]
     launch.restype = ctypes.c_int
     return launch
+
+
+def _evaluate(kernel, projected, mu, score, trait):
+    k, n = projected.shape
+    device = projected.device
+    tails = torch.empty((k, 2), device=device, dtype=torch.float64)
+    err = kernel(*(x.data_ptr() for x in (projected, mu, score, trait, tails)),
+                 n, mu.shape[0], k, 512, torch.cuda.current_stream(device).cuda_stream)
+    if err:
+        raise RuntimeError(f"SPA CUDA kernel launch error {err}")
+    return tails
+
+
+def _matched_tails(tails, retry):
+    # A one is a solver sentinel on the initial pass. On the adaptive
+    # pass, a support endpoint may legitimately have mass one.
+    invalid = ~torch.isfinite(tails) | (tails < 0.) | (tails >= 1.)
+    positions = torch.where(invalid.any(dim=1))[0]
+    if len(positions):
+        tails[positions] = torch.where(invalid[positions], retry(positions), tails[positions])
+    failed = (~torch.isfinite(tails) | (tails < 0.) | (tails > 1.)).any(dim=1)
+    p = tails.sum(dim=1).clamp_max_(1.)
+    return p.masked_fill_(failed, 1.), failed, invalid.any(dim=1) & ~failed
 
 
 def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
@@ -54,8 +82,9 @@ def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
     For a burden, replace G with G times the original vector of weights.
     Do not standardize scores or weights. The upstream solver uses absolute
     cutoffs in the original units. A failed tail gives p=1 and failed=True.
+    In matched mode only, return a third flag vector for successful repairs.
     """
-    if mode not in ("stable", "reference"):
+    if mode not in ("stable", "reference", "matched"):
         raise ValueError("invalid SPA mode")
     if kind not in ("single", "burden"):
         raise ValueError("kind must be 'single' or 'burden'")
@@ -72,18 +101,20 @@ def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
             or not 0 < n < 2**31 or not 0 < t < 2**31 or k >= 2**30):
         raise ValueError("incompatible score, trait or sample dimensions")
     if not k:
-        return torch.empty_like(score), torch.empty_like(score, dtype=torch.bool)
+        empty = torch.empty_like(score, dtype=torch.bool)
+        return (torch.empty_like(score), empty, empty) if mode == "matched" else (torch.empty_like(score), empty)
 
     with torch.cuda.device(device):
-        stream = torch.cuda.current_stream(device)
-        kernel = _compiled(device.index, mode=="reference")
+        kernel = _compiled(device.index, mode=="reference", matched=mode=="matched")
         args = (projected.contiguous(), mu.contiguous(), score.contiguous(),
                 trait.long().contiguous())
-        tails = torch.empty((k, 2), device=device, dtype=torch.float64)
-        err = kernel(*(x.data_ptr() for x in (*args, tails)),
-                     n, t, k, 512, stream.cuda_stream)
-        if err:
-            raise RuntimeError(f"SPA CUDA kernel launch error {err}")
+        tails = _evaluate(kernel, *args)
+        if mode == "matched":
+            def retry(positions):
+                g, prob, stat, ids = args
+                return _evaluate(_compiled(device.index, rescue=True), g.index_select(0, positions),
+                                 prob, stat[positions], ids[positions])
+            return _matched_tails(tails, retry)
         p = (tails[:, 0] + tails[:, 1]).clamp_max_(1.)
         failed = (tails[:, 0] == 1.) | (tails[:, 1] == 1.)
         return p, failed

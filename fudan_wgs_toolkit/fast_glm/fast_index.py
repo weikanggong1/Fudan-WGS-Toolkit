@@ -141,6 +141,7 @@ class FastIndex:
         self.n, self.chromosome = m["n"], m["chromosome"]
         for kind in BLOCKS:
             block = Block(self.path / kind, m[kind], self.chromosome)
+            block.n = self.n
             setattr(self, kind, block)
             if verify:
                 block.verify()

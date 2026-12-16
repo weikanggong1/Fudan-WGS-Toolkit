@@ -102,6 +102,14 @@ __device__ double first(Column c, double t, Sum *buf) {
 __device__ double bisection(Column c, Sum *buf) {
     double a=-100., b=100., lo=a, hi=b;
     double fa=first(c,a,buf), fb=first(c,b,buf);
+#ifdef STAAR_MONOTONE
+    // For Bernoulli cumulants K' is nondecreasing. If both endpoints
+    // miss zero on the same side, shrinking this interval cannot help.
+    // Preserve the direct calculation near the sign boundary; a 0 return
+    // explicitly requests the adaptive, residual-checked tail evaluator.
+    if(isfinite(fa) && isfinite(fb) && ((fa>tol && fb>tol) || (fa< -tol && fb< -tol)))
+        return 0.;
+#endif
     for (int k=0; k<limit && fabs(hi-lo)>tol && (fa>=0.)==(fb>=0.); ++k) {
         const double step = (b-a)/((1.+sqrt(5.))/2.);
         hi=a+step; lo=b-step;

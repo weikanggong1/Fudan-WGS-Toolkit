@@ -70,3 +70,40 @@ extern "C" int burdens(int n,int m,const int64_t* ptr,const int32_t* idx,
     }
     return 0;
 }
+
+// Scatter adds into caller-owned CUDA rows, so reject malformed native
+// columns before they can be copied to the device.
+extern "C" int check_columns(int n,int m,const int64_t* ptr,const int32_t* idx,
+                             const uint8_t* state) {
+    const int64_t base=ptr[0];
+    for(int j=0;j<m;j++) {
+        int last=-1;
+        for(int64_t k=ptr[j]-base;k<ptr[j+1]-base;k++) {
+            if(idx[k]<=last || idx[k]>=n || state[k]<1 || state[k]>3) return 1;
+            last=idx[k];
+        }
+    }
+    return 0;
+}
+
+// Row-major N x channels, sharing one sparse pass across all burden weights.
+extern "C" int weighted_burdens(int n,int m,int channels,const int64_t* ptr,
+        const int32_t* idx,const uint8_t* state,const double* maf,
+        const double* weights,double* out) {
+    const int64_t base=ptr[0];
+    std::fill_n(out,int64_t(n)*channels,0.);
+    for(int j=0;j<m;j++) {
+        const double* __restrict__ w=weights+int64_t(j)*channels;
+        int last=-1;
+        for(int64_t k=ptr[j]-base;k<ptr[j+1]-base;k++) {
+            const int i=idx[k];
+            if(i<=last || i>=n || state[k]<1 || state[k]>3) return 1;
+            last=i;
+            const double dose=state[k]==3 ? 2*maf[j] : state[k];
+            double* __restrict__ dst=out+int64_t(i)*channels;
+            #pragma omp simd
+            for(int z=0;z<channels;z++) dst[z]+=dose*w[z];
+        }
+    }
+    return 0;
+}
