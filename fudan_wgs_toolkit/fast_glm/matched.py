@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
+from threading import Lock
 
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -12,6 +13,7 @@ import torch
 from ..masks import association_weights
 from . import fast_engine as engine, matched_tails
 from .fast_engine import require
+from .mask_limits import scan_guarded, validate_limits
 
 
 def _validate_block(block, n):
@@ -327,12 +329,17 @@ class GeneScanner:
     """
 
     def __init__(self, model, *, threads=8, spa_batch=768, eigen_cpu_max=2048,
-                 gpu_burden=True, prefetch=5, skip_unconverged=False):
+                 gpu_burden=True, prefetch=5, skip_unconverged=False,
+                 timeout_min_variants=20000, mask_timeout_s=None):
         require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0
                 and 1 <= prefetch <= 8, "invalid gene scan options")
         require(model.t > 0 and model.residual.shape == (model.n, model.t)
                 and model.Q.shape == (model.n, model.p)
                 and model.residual.dtype == model.Q.dtype == np.float64, "invalid prefit model")
+        validate_limits(timeout_min_variants, mask_timeout_s)
+        self.timeout_min_variants = timeout_min_variants
+        self.mask_timeout_s = mask_timeout_s
+        self._isolation_lock = Lock()
         self.model = model
         self.threads = threads
         self.batch = spa_batch
@@ -355,22 +362,31 @@ class GeneScanner:
         self.cache.clear()
         self.pool = None
 
+    def _scan_raw(self, block, progress=None):
+        """One ordinary range, prior to merging dependent masks."""
+        m = self.model
+        if m.binary:
+            if "gg" not in self.cache:
+                self.cache["gg"] = engine.gpu_fit(m, build_features=False)
+            return _binary(block, m, self.pool, self.batch, self.cache["gg"],
+                           self.gpu_burden, self.prefetch, progress)
+        return _continuous(block, m, self.pool, self.cutoff, self.cache, progress,
+                           self.skip_unconverged)
+
     @torch.inference_mode()
-    def scan(self, block, *, progress=None):
+    def scan(self, block, *, progress=None, on_mask=None):
         """Return merged tests, raw tests and audit fields in input order."""
         start = time.perf_counter()
         require(self.pool is not None, "use GeneScanner as a context manager")
         m = self.model
         _validate_block(block, m.n)
-        if m.binary:
-            if "gg" not in self.cache:
-                self.cache["gg"] = engine.gpu_fit(m, build_features=False)
-            values, raw, stats = _binary(block, m, self.pool, self.batch, self.cache["gg"],
-                                         self.gpu_burden, self.prefetch, progress)
+        guarded = [] if self.mask_timeout_s is None else [
+            i for i, job in enumerate(block.jobs) if job["m"] >= self.timeout_min_variants]
+        if guarded:
+            values, raw, stats = scan_guarded(self, block, guarded, progress, on_mask)
         else:
-            values, raw, stats = _continuous(block, m, self.pool, self.cutoff, self.cache, progress,
-                                              self.skip_unconverged)
-        skipped = set(stats.get("unconverged", ()))
+            values, raw, stats = self._scan_raw(block, progress)
+        skipped = set(stats.get("unconverged", ())) | set(stats.get("timed_out", ()))
         if skipped:
             # A combined missense test requires the original disruptive mask.
             lost = {(j["kind"], j["gene_name"]) for j in (block.jobs[i] for i in skipped)
@@ -392,7 +408,8 @@ class GeneScanner:
 @torch.inference_mode()
 def scan_genes(block, X, Y, family, *, threads=8, model=None,
                spa_batch=768, eigen_cpu_max=2048, gpu_burden=True,
-               prefetch=5, progress=None, skip_unconverged=False):
+               prefetch=5, progress=None, skip_unconverged=False,
+               timeout_min_variants=20000, mask_timeout_s=None, on_mask=None):
     """Scan an ordered mask block on the current device, without a single-site scan.
 
     Supply float64-compatible arrays X[N,P] including the intercept and Y[N,T]
@@ -402,6 +419,9 @@ def scan_genes(block, X, Y, family, *, threads=8, model=None,
     [mask,trait,test]. With skip_unconverged=True, exhausted eigensolver
     retries yield NaN rows. Pass skipped=stats["skipped_indices"] to
     fast_io.publish_genes to preserve these rows as explicit missing values.
+    Set mask_timeout_s to a positive time budget to isolate each mask with at
+    least timeout_min_variants columns. Expired tests follow the same missing
+    value convention. on_mask(event) receives start and end notifications.
     """
     require(family in ("continuous", "binary"), "unknown outcome family")
     require(threads > 0 and 0 < spa_batch <= 8192 and eigen_cpu_max >= 0,
@@ -426,7 +446,8 @@ def scan_genes(block, X, Y, family, *, threads=8, model=None,
         fit_s = time.perf_counter()-start
         with GeneScanner(model, threads=threads, spa_batch=spa_batch, eigen_cpu_max=eigen_cpu_max,
                          gpu_burden=gpu_burden, prefetch=prefetch,
-                         skip_unconverged=skip_unconverged) as worker:
-            merged, raw, stats = worker.scan(block, progress=progress)
+                         skip_unconverged=skip_unconverged, timeout_min_variants=timeout_min_variants,
+                         mask_timeout_s=mask_timeout_s) as worker:
+            merged, raw, stats = worker.scan(block, progress=progress, on_mask=on_mask)
     stats.update(fit_s=fit_s, compute_s=time.perf_counter()-start)
     return model, merged, raw, stats

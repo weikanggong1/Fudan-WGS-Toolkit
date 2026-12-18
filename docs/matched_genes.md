@@ -103,7 +103,7 @@ def scan_both(block, continuous_model, binary_model, output):
 
 - `gene_chunks(block, target)` 生成共享输入数组的分块视图。`target` 是期望集合数，默认 256。同一区域和基因的类别在同一块内完成，避免错义变异和破坏性错义变异在合并时分离。分块可以略超目标。
 - `GenePipeline` 的 `device` 为当前可见 GPU 的零起始序号。`continuous_threads`、`binary_threads` 分别是两组工作线程数，默认 8、3。`spa_batch`、`eigen_cpu_max`、`gpu_burden`、`prefetch` 与 `scan_genes` 相同。
-- `submit(family, batches, write, progress=None)` 接收一个表型家族和多个批次。每批为零参数模型加载函数与一组 `(key, block)`，返回可等待的 Future。键由调用者指定，需唯一标识任务。加载函数应返回本批的 `fast_engine.fit` 结果。在流水线退出前不要修改任何输入。
+- `submit(family, batches, write, progress=None, on_mask=None)` 接收一个表型家族和多个批次。每批为零参数模型加载函数与一组 `(key, block)`，返回可等待的 Future。键由调用者指定，需唯一标识任务。加载函数应返回本批的 `fast_engine.fit` 结果。在流水线退出前不要修改任何输入。
 - `write(key, block, model, merged, raw, stats)` 负责保存一块。退出上下文时会等待全部写出，工作线程或写线程出错会抛出异常。示例写入新目录。需要断点续跑时，调用者应在发布后保存校验和、输入绑定和完成标记，重新提交前逐块核验。
 - `progress(key, count)` 接收这次新完成的集合数。计数可以从多个线程并发到达，累计计数时需加锁。使用单批接口 `scan_genes` 时，回调只接收增量 `count`。
 - `GeneScanner(model, threads=8, ...)` 用于一组已拟合模型的串行分块。进入上下文后调用 `scan(block, progress=None)` 返回 `merged, raw, stats`。在外层将 BLAS 线程数设为 1 以避免嵌套并行。
@@ -121,6 +121,37 @@ def scan_both(block, continuous_model, binary_model, output):
 - `GenePipeline`、`GeneScanner` 和 `scan_genes` 都接受 `skip_unconverged`。默认值为 `False`，重试失败会抛出 `EigenConvergenceError`。设为 `True` 后，仅在有限矩阵重试仍失败时将对应集合和当前表型批次的检验值标为缺失。若破坏性错义集合失败，依赖它的合并错义检验也会标为缺失。输入异常、显存不足和其他运行错误会继续抛出。
 - `stats["unconverged"]` 记录连续表型中重试失败的集合下标。`stats["skipped_indices"]` 还包括受影响的合并检验，下标从当前分块的 0 开始。返回的概率数组以 NaN 表示这些行。`stats["tail_audit"]` 中的 `gpu_evd_split`、`gpu_evd_fallback` 和 `cpu_evd_retry` 分别记录 GPU 批次拆分、GPU 回退成功和 CPU 重试成功的次数。没有触发的计数可省略。
 - 写出时传入 `publish_genes(..., skipped=stats["skipped_indices"])`。CSV 保留原来的行顺序，缺失的概率写为 `NA`。返回的 `genes` 是集合总数，`omnibus` 是有效主检验数，`skipped_omnibus` 是跳过的主检验数，未跳过时该字段可省略。汇总显著性或计算相关系数时需剔除缺失值。
+
+### 给超大集合设置时限
+
+在 Linux 上，`scan_genes`、`GeneScanner` 和 `GenePipeline` 可以对单个集合设置时限。默认关闭。只要为 `mask_timeout_s` 传入正数，程序就会将达到门槛的集合交给单独的进程处理。每个集合、每个表型批次独立计时。连续表型与二分类表型都支持该设置。
+
+- `timeout_min_variants` 为触发保护的最少变异数，默认 20000，须为至少 2 的整数。变异数等于门槛时也启用保护。
+- `mask_timeout_s` 为秒数，默认 `None`。计时包含单集合输入暂存、子进程启动、计算和设备同步。等待同一管线的另一个受保护集合结束时不计时。暂存期间使用匿名文件，需给内存或 `TMPDIR` 预留一个模型批次和单个稀疏集合的空间。暂存和进程回收可能有少量额外耗时。
+- `scan_genes(..., on_mask=callback)` 和 `scanner.scan(..., on_mask=callback)` 调用 `callback(event)`。`pipeline.submit(..., on_mask=callback)` 调用 `callback(key, event)`，其中 `key` 是提交该分块的标识。事件包含块内下标 `index`、变异数 `variants`、时限 `timeout_s` 和状态 `status`。开始状态为 `started`，结束状态为 `completed`、`timeout` 或 `unconverged`，结束时另附 `elapsed_s`。
+- 超时后终止对应进程组并回收进程。该集合在当前批次中的概率保留原始行号并记为缺失。依赖它的合并检验同样缺失。其他集合继续运行。子进程发生其他错误时仍向调用者报错。
+- 有受保护集合时，`stats["guarded_masks"]` 记录结束事件，`stats["timed_out"]` 只记录直接超时的下标。`stats["skipped_indices"]` 包含所有应排除的集合。统计复现率、显著结果及相关系数时，排除缺失概率。
+
+下例的 `block` 为已筛选的集合输入，`X` 是含截距的样本 × 协变量矩阵，`Y` 是相同样本顺序的连续表型矩阵。`target` 为本次结果的新目录。时限取 15 分钟。
+
+```python
+import json
+from pathlib import Path
+from fudan_wgs_toolkit.fast_glm.matched import scan_genes
+from fudan_wgs_toolkit.fast_glm.fast_io import publish_genes
+
+target = Path("guarded_results")
+target.mkdir(exist_ok=False)
+model, merged, raw, stats = scan_genes(
+    block, X, Y, "continuous", timeout_min_variants=20000, mask_timeout_s=900,
+    on_mask=lambda event: print(event, flush=True),
+)
+counts = publish_genes(target, block, model, merged, raw, skipped=stats["skipped_indices"])
+(target / "guarded_masks.json").write_text(
+    json.dumps(stats.get("guarded_masks", []), allow_nan=False), encoding="utf-8"
+)
+print(counts["omnibus"], counts.get("skipped_omnibus", 0))
+```
 
 ## 按染色体分配 GPU
 

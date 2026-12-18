@@ -4,13 +4,14 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from types import SimpleNamespace
+from threading import Lock
 
 import torch
 from threadpoolctl import threadpool_limits
 
 from .fast_engine import require
 from .matched import GeneScanner
+from .mask_limits import mask_view, validate_limits
 
 
 def gene_chunks(block, target=256):
@@ -30,16 +31,7 @@ def gene_chunks(block, target=256):
         while stop < bound:
             bound = max(bound, last[keys[stop]] + 1)
             stop += 1
-        a, b = jobs[first]["start"], jobs[stop-1]["stop"]
-        left, right = int(block.ptr[a]), int(block.ptr[b])
-        items = [dict(j, start=j["start"] - a, stop=j["stop"] - a) for j in jobs[first:stop]]
-        anno = getattr(block, "anno", None)
-        yield SimpleNamespace(
-            n=block.n, m=b-a, chromosome=block.chromosome, jobs=items,
-            ptr=block.ptr[a:b+1] - left, idx=block.idx[left:right], state=block.state[left:right],
-            maf=block.maf[a:b], annotation_names=getattr(block, "annotation_names", ()),
-            anno=anno[a:b] if anno is not None else None,
-        )
+        yield mask_view(block, first, stop)
         first = stop
 
 
@@ -54,11 +46,14 @@ class GenePipeline:
 
     def __init__(self, *, device=0, continuous_threads=8, binary_threads=3,
                  eigen_cpu_max=2048, spa_batch=768, gpu_burden=True, prefetch=5,
-                 skip_unconverged=False):
+                 skip_unconverged=False, timeout_min_variants=20000, mask_timeout_s=None):
+        validate_limits(timeout_min_variants, mask_timeout_s)
+        self._isolation_lock = Lock()
         self.device = device
         self.options = dict(eigen_cpu_max=eigen_cpu_max, spa_batch=spa_batch,
                             gpu_burden=gpu_burden, prefetch=prefetch,
-                            skip_unconverged=skip_unconverged)
+                            skip_unconverged=skip_unconverged, mask_timeout_s=mask_timeout_s,
+                            timeout_min_variants=timeout_min_variants)
         self.threads = {"continuous": continuous_threads, "binary": binary_threads}
         self.active = False
 
@@ -76,7 +71,7 @@ class GenePipeline:
         self.active = True
         return self
 
-    def submit(self, family, batches, write, progress=None):
+    def submit(self, family, batches, write, progress=None, on_mask=None):
         """Queue a block. Keep at most two input blocks per family."""
         require(self.active and family in self.lanes, "inactive pipeline or unknown family")
         for queue in self.pending.values():
@@ -85,23 +80,28 @@ class GenePipeline:
         queue = self.pending[family]
         if len(queue) >= 2:
             queue.popleft().result()
-        task = self.lanes[family].submit(self._run, family, batches, write, progress)
+        task = self.lanes[family].submit(self._run, family, batches, write, progress, on_mask)
         queue.append(task)
         return task
 
-    def _run(self, family, batches, write, progress):
+    def _run(self, family, batches, write, progress, on_mask):
         pending = None
         with torch.cuda.device(self.device), torch.inference_mode(), torch.cuda.stream(self.streams[family]):
             for load_model, chunks in batches:
                 model = load_model()
                 require(model.binary == (family == "binary"), "model family mismatch")
                 with GeneScanner(model, threads=self.threads[family], **self.options) as scanner:
+                    scanner._isolation_lock = self._isolation_lock
                     for token, block in chunks:
                         callback = None
                         if progress is not None:
                             def callback(count, key=token):
                                 progress(key, count)
-                        result, raw, stats = scanner.scan(block, progress=callback)
+                        notify = None
+                        if on_mask is not None:
+                            def notify(event, key=token):
+                                on_mask(key, event)
+                        result, raw, stats = scanner.scan(block, progress=callback, on_mask=notify)
                         if pending is not None:
                             pending.result()
                         # All output arrays are host-resident. The next scan can
