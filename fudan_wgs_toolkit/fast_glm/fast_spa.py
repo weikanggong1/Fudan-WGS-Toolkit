@@ -14,13 +14,8 @@ from pathlib import Path
 
 import torch
 
-P_FILTER_CUTOFF = 0.05
-TOL = 2.0**-13
-MAX_ITER = 1000
-
-
 @lru_cache(None)
-def _compiled(device_index, legacy=False, *, matched=False, rescue=False):
+def _compiled(device_index, *, rescue=False):
     src = Path(__file__).resolve().with_suffix(".cu")
     if rescue:
         src = src.with_name("spa_rescue.cu")
@@ -28,17 +23,11 @@ def _compiled(device_index, legacy=False, *, matched=False, rescue=False):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     arch = "sm_%d%d" % torch.cuda.get_device_capability(device_index)
     key = hashlib.sha256(src.read_bytes()).hexdigest()[:20]
-    if legacy:
-        key += "_legacy"
-    if matched:
-        key += "_matched"
     target = path / f"staar_{arch}_{key}.so"
     if not target.is_file():
         with tempfile.TemporaryDirectory(dir=path) as directory:
             tmp = Path(directory) / "kernel.so"
             subprocess.run(["nvcc", "-O3", "--shared", "--std=c++17",
-                            *(["-DSTAAR_LEGACY_OVERFLOW"] if legacy else []),
-                            *(["-DSTAAR_MONOTONE"] if matched else []),
                             "-arch="+arch, "-Xcompiler=-fPIC", str(src),
                             "-o", str(tmp)], check=True,
                            env={**os.environ, "TMPDIR": directory})
@@ -72,8 +61,8 @@ def _matched_tails(tails, retry):
     return p.masked_fill_(failed, 1.), failed, invalid.any(dim=1) & ~failed
 
 
-def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
-    """Return FP64 p[K] and boolean failed[K] on the caller's CUDA stream.
+def spa_selected(projected, mu, score, trait):
+    """Return FP64 p[K], boolean failed[K] and repaired[K] on the caller's CUDA stream.
 
     Pass only candidates selected by finite normal P < 0.05. All inputs
     must be on one CUDA device. The caller supplies 0-based trait[K] and
@@ -82,12 +71,7 @@ def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
     For a burden, replace G with G times the original vector of weights.
     Do not standardize scores or weights. The upstream solver uses absolute
     cutoffs in the original units. A failed tail gives p=1 and failed=True.
-    In matched mode only, return a third flag vector for successful repairs.
     """
-    if mode not in ("stable", "reference", "matched"):
-        raise ValueError("invalid SPA mode")
-    if kind not in ("single", "burden"):
-        raise ValueError("kind must be 'single' or 'burden'")
     if projected.ndim != 2 or mu.ndim != 2:
         raise ValueError("expected projected[K,N] and mu[T,N]")
     k, n = projected.shape
@@ -102,19 +86,16 @@ def spa_selected(projected, mu, score, trait, *, kind="single", mode="stable"):
         raise ValueError("incompatible score, trait or sample dimensions")
     if not k:
         empty = torch.empty_like(score, dtype=torch.bool)
-        return (torch.empty_like(score), empty, empty) if mode == "matched" else (torch.empty_like(score), empty)
+        return torch.empty_like(score), empty, empty
 
     with torch.cuda.device(device):
-        kernel = _compiled(device.index, mode=="reference", matched=mode=="matched")
+        kernel = _compiled(device.index)
         args = (projected.contiguous(), mu.contiguous(), score.contiguous(),
                 trait.long().contiguous())
         tails = _evaluate(kernel, *args)
-        if mode == "matched":
-            def retry(positions):
-                g, prob, stat, ids = args
-                return _evaluate(_compiled(device.index, rescue=True), g.index_select(0, positions),
-                                 prob, stat[positions], ids[positions])
-            return _matched_tails(tails, retry)
-        p = (tails[:, 0] + tails[:, 1]).clamp_max_(1.)
-        failed = (tails[:, 0] == 1.) | (tails[:, 1] == 1.)
-        return p, failed
+
+        def retry(positions):
+            g, prob, stat, ids = args
+            return _evaluate(_compiled(device.index, rescue=True), g.index_select(0, positions),
+                             prob, stat[positions], ids[positions])
+        return _matched_tails(tails, retry)

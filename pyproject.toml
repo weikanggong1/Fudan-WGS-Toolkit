@@ -4,25 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fudan-wgs-toolkit"
-version = "0.15.0"
-description = "Fudan WGS Toolkit: Python GPU association analysis for binary or continuous phenotypes"
+version = "0.16.0"
+description = "Fudan WGS Toolkit: PLINK preparation and multi-phenotype GPU association analysis"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
-dependencies = ["numpy>=1.26,<2", "pandas>=1.4", "scipy>=1.13", "torch>=2.4", "zstandard>=0.22", "triton>=3.0; platform_system == 'Linux'"]
+dependencies = ["numpy>=1.26,<2", "pandas>=1.4", "scipy>=1.13", "torch>=2.4", "zstandard>=0.22", "threadpoolctl>=3.1", "pyarrow>=12"]
 
 [project.optional-dependencies]
-fast-glm = ["pyarrow>=12", "threadpoolctl>=3.1"]
-test = ["pytest>=7"]
-parquet = ["pyarrow>=12"]
 annotations = ["rdata==0.11.2"]
 
 [project.scripts]
+fudan-wgs = "fudan_wgs_toolkit.fast_glm:main"
 run-fast-wgs = "fudan_wgs_toolkit.fast_glm:main"
-fudan-wgs = "fudan_wgs_toolkit.run:main"
 prepare-WGS-data = "fudan_wgs_toolkit.prepare:main"
-run-WGS-all-binanry = "fudan_wgs_toolkit.run:main"
-run-WGS-continuous = "fudan_wgs_toolkit.continuous_run:main"
-generate_simulated_data = "fudan_wgs_toolkit.simulate:main"
 single_subj_preprocessing = "fudan_wgs_toolkit.single_preprocessing:main"
 build-preprocessing-hc-guard = "fudan_wgs_toolkit.build_preprocessing_hc_guard:main"
 

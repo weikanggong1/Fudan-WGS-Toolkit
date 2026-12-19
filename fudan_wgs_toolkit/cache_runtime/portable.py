@@ -1,9 +1,4 @@
-"""Self-contained metadata for a complete six-state chromosome cache.
-
-Runtime readers use NumPy memory maps and the existing validated CSR adapter.
-They never open, stat or import a native genotype SDK. ``export_metadata`` is a
-preparation operation on a supplied reader; it does not export genotypes.
-"""
+"""Verified typed arrays and UTF-8 fields for PLINK input caches."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -18,8 +13,6 @@ import time
 import numpy as np
 
 from ..npy_io import readonly_npy_mmap
-from .adapter_fast import CachedGenotypeAdapter
-from .fast_container import Container
 
 
 FORMAT = "portable-six-state-metadata-v1"
@@ -180,188 +173,26 @@ def _value_writer(directory, name, values):
     return _ArrayWriter(directory, name, array.dtype, array.shape[1:])
 
 
-def _export_field(reader, path, directory, name, block_size):
-    writer = flat_writer = row_offsets = None
-    total_rows = flat_count = 0
-    for begin in range(0, reader.n_variants, block_size):
-        indices = np.arange(begin, min(begin + block_size, reader.n_variants), dtype=np.int64)
-        values = reader.read_field(path, indices)
-        if isinstance(values, list):
-            if writer is not None:
-                raise ValueError("fixed metadata became variable-length")
-            if row_offsets is None:
-                row_offsets = _ArrayWriter(directory, name + ".rows", "<u8")
-                row_offsets.append(np.asarray([0], dtype="<u8"))
-            ends = np.empty(len(values), dtype="<u8")
-            for index, row in enumerate(values):
-                row = np.asarray(row)
-                if row.ndim < 1:
-                    raise ValueError("ragged metadata rows must be arrays")
-                # Empty native rows can have a generic float dtype. Defer
-                # selecting flat type until actual stored values arrive.
-                if len(row):
-                    if flat_writer is None:
-                        flat_writer = _value_writer(directory, name + ".values", row)
-                    flat_writer.append(row)
-                flat_count += len(row)
-                ends[index] = flat_count
-            row_offsets.append(ends)
-        else:
-            if row_offsets is not None:
-                raise ValueError("variable-length metadata became fixed")
-            values = np.asarray(values)
-            if len(values) != len(indices):
-                raise ValueError("metadata read changed the variant axis")
-            if writer is None:
-                writer = _value_writer(directory, name, values)
-            writer.append(values)
-        if len(values) != len(indices):
-            raise ValueError("metadata read changed the variant axis")
-        total_rows += len(indices)
-    if total_rows != reader.n_variants:
-        raise ValueError("metadata field coverage differs from variants")
-    if row_offsets is not None:
-        if flat_writer is None:
-            flat_writer = _ArrayWriter(directory, name + ".values", "<f8")
-        return dict(kind="ragged", shape=[total_rows], offsets=row_offsets.finish(),
-                    values=flat_writer.finish())
-    if writer is None:
-        writer = _ArrayWriter(directory, name, "<f8")
-    return writer.finish()
-
-
-def _complete_annotation_coverage(coverage, fields, directory, n_variants, block_size):
-    """Prove optional complete coverage from the actual exported boolean field."""
-    if not isinstance(coverage, dict):
-        raise ValueError("annotation_coverage must be a complete coverage mapping")
-    result = dict(coverage)
-    expected = dict(n_variants=n_variants, matched_variants=n_variants,
-                    missing_snv=0, missing_non_snv=0)
-    if any(type(result.get(name)) is not int or result[name] != count
-           for name, count in expected.items()):
-        raise ValueError("annotation_coverage must describe complete selected-variant coverage")
-    if result.get("allow_missing_non_snv", False) is not False:
-        raise ValueError("complete annotation_coverage cannot allow missing annotations")
-    field = result.get("available_field", "annotation_available")
-    if not isinstance(field, str) or field not in fields:
-        raise ValueError("annotation_coverage requires an exported availability field")
-    spec = fields[field]
-    if (spec.get("kind") != "dense" or spec.get("shape") != [n_variants]
-            or np.dtype(spec.get("dtype")).kind != "b"):
-        raise ValueError("annotation availability must be a boolean selected-variant vector")
-    values = np.load(Path(directory) / spec["file"], mmap_mode="r", allow_pickle=False)
-    try:
-        if values.shape != (n_variants,) or values.dtype.kind != "b":
-            raise ValueError("annotation availability must be a boolean selected-variant vector")
-        matched = sum(int(np.count_nonzero(values[begin:begin + block_size]))
-                      for begin in range(0, n_variants, block_size))
-        if matched != n_variants:
-            raise ValueError("annotation availability differs from complete coverage proof")
-    finally:
-        mapping = getattr(values, "_mmap", None)
-        if mapping is not None:
-            mapping.close()
-    result.update(available_field=field, allow_missing_non_snv=False)
+def _indices(values, size: int, label: str) -> np.ndarray:
+    result = np.asarray(values)
+    if result.ndim != 1 or result.dtype.kind not in "iu":
+        raise ValueError(f"{label} must be a one-dimensional integer array")
+    result = result.astype(np.int64, copy=False)
+    if np.any(result < 0) or np.any(result >= size):
+        raise IndexError(f"{label} is outside the genotype dimension")
+    # Physical variant requests are usually already strictly ordered. Adjacent
+    # comparison proves uniqueness without np.unique's copied sort workspace;
+    # arbitrary request order retains the original duplicate check and order.
+    if (len(result) > 1 and not np.all(result[1:] > result[:-1])
+            and len(np.unique(result)) != len(result)):
+        raise ValueError(f"{label} contains duplicate indices")
     return result
-
-
-def export_metadata(reader, container_directory, output_directory, field_paths, *,
-                    annotation_catalog=None, annotation_names=(), qc_path="annotation/filter",
-                    block_size=65536, sample_pairs=None, annotation_coverage=None):
-    """Prepare immutable metadata beside a verified complete genotype cache.
-
-    ``reader`` supplies sample IDs and chunked metadata. ``field_paths`` are
-    aligned variant fields, including position/chromosome/variant.id/allele,
-    QC and every requested mask/weight annotation. Native genotype is never
-    read here. The completed manifest binds the exact target cache manifest.
-    Optional ``annotation_coverage`` declares complete selected-axis coverage;
-    its counts are checked against an exported all-true boolean availability
-    vector before the same atomic metadata/COMPLETE publication. Omitting it
-    preserves the previous metadata schema and export behavior.
-    """
-    if type(block_size) is not int or block_size < 1:
-        raise ValueError("block_size must be a positive integer")
-    output = Path(output_directory)
-    if output.exists():
-        raise FileExistsError("refusing to overwrite portable metadata")
-    cache = Path(container_directory)
-    container = Container(cache)
-    temporary = output.with_name(output.name + ".partial-%d" % os.getpid())
-    if temporary.exists():
-        raise FileExistsError("portable metadata preparation directory already exists")
-    started = time.perf_counter()
-    try:
-        if reader.n_variants != container.manifest["m"]:
-            raise ValueError("native metadata and target cache variant dimensions differ")
-        from ..identity import sample_keys, validate_sample_pairs
-        if sample_pairs is None:
-            if not callable(getattr(reader, "sample_pairs", None)):
-                raise ValueError("metadata export requires explicit full-source FID/IID sample_pairs")
-            sample_pairs = reader.sample_pairs()
-        pairs = validate_sample_pairs(sample_pairs, where="metadata source sample pairs")
-        if pairs.shape != (reader.n_samples, 2):
-            raise ValueError("source sample dimension differs from FID/IID pairs")
-        if np.any(container.samples < 0) or np.any(container.samples >= reader.n_samples):
-            raise ValueError("cache samples exceed metadata source axis")
-        temporary.mkdir(parents=True, mode=0o700)
-        # The portable sample axis is the cached population, not the native
-        # file's larger source population. Retain original rows as provenance;
-        # association indices are positions in this portable population axis.
-        pairs = pairs[container.samples]
-        samples = sample_keys(pairs)
-        np.save(temporary / "sample_pairs.npy", pairs, allow_pickle=False)
-        np.save(temporary / "sample_ids.npy", samples, allow_pickle=False)
-        np.save(temporary / "source_sample_rows.npy", container.samples, allow_pickle=False)
-        fields = {}
-        for index, path in enumerate(dict.fromkeys(field_paths)):
-            if not isinstance(path, str) or not path or path.startswith("genotype/"):
-                raise ValueError("only named variant metadata fields can be exported")
-            fields[path] = _export_field(reader, path, temporary, "field_%03d" % index, block_size)
-        required = {"position", "chromosome", "variant.id", "allele", qc_path}
-        required.update((annotation_catalog or {}).values())
-        if not required <= fields.keys():
-            raise ValueError("portable metadata lacks required variant/QC/annotation fields")
-        coverage = (None if annotation_coverage is None else
-                    _complete_annotation_coverage(annotation_coverage, fields, temporary,
-                                                  reader.n_variants, block_size))
-        files = {p.name: dict(sha256=_sha(p), size=p.stat().st_size)
-                 for p in temporary.iterdir() if p.is_file()}
-        manifest = dict(schema_version=1, format=FORMAT, n_samples=len(container.samples),
-            n_source_samples=reader.n_samples, source_sample_rows="source_sample_rows.npy",
-            n_variants=reader.n_variants, sample_ids="sample_ids.npy",
-            sample_pairs="sample_pairs.npy", sample_identifier_format="fid_iid_json",
-            genotype_manifest_sha256=_sha(cache / "manifest.json"),
-            genotype_sample_axis_sha256=container.manifest["sample_sha256"],
-            fields=fields, files=files,
-            analysis=dict(annotation_catalog=dict(annotation_catalog or {}),
-                          annotation_names=list(annotation_names), qc_path=qc_path),
-            preparation=dict(metadata_only=True, genotype_read=False,
-                             block_size=block_size, seconds=time.perf_counter() - started))
-        if coverage is not None:
-            manifest["annotation_coverage"] = coverage
-        document = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False).encode() + b"\n"
-        (temporary / "manifest.json").write_bytes(document)
-        (temporary / "COMPLETE").write_text(hashlib.sha256(document).hexdigest())
-        for path in temporary.iterdir():
-            path.chmod(0o600)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(temporary, output)
-        return manifest
-    except BaseException:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
-    finally:
-        container.close()
 
 
 class PortableMetadataReader:
     """Read aligned fields lazily from a completed metadata directory."""
     sample_axis_kind = "prepared_population"
-    def __init__(self, metadata_directory, container_directory, *, verify_checksums=True,
-                 legacy_numeric=False):
-        if type(legacy_numeric) is not bool:
-            raise ValueError("legacy_numeric must be an explicit boolean")
+    def __init__(self, metadata_directory, container_directory, *, verify_checksums=True):
         self.directory = Path(metadata_directory).resolve()
         self._closed = False
         self._arrays, self._identities, self._validated_offsets = {}, {}, set()
@@ -403,13 +234,6 @@ class PortableMetadataReader:
                                           where="prepared sample pairs")
             if pairs.shape[0] != self.n_samples or not np.array_equal(samples, sample_keys(pairs)):
                 raise ValueError("prepared FID/IID pairs differ from sample keys")
-        elif legacy_numeric and self.manifest["sample_identifier_format"] == "positive_decimal_int64":
-            # Explicit PheWAS compatibility only: preserve the completed older
-            # cache's exact participant IDs; never manufacture FID/IID pairs.
-            if samples.dtype != np.int64 or np.any(samples <= 0):
-                raise ValueError("legacy portable sample identifiers must be positive int64")
-            if "sample_pairs" in self.manifest:
-                raise ValueError("legacy metadata cannot also declare a FID/IID sample axis")
         else:
             raise ValueError("prepared metadata requires explicit FID/IID sample pairs")
         if len(np.unique(samples)) != self.n_samples:
@@ -584,7 +408,6 @@ class PortableMetadataReader:
         return ref, alt
 
     def read_field(self, path, variant_indices=None):
-        from ..genotype import _indices
         indices = None if variant_indices is None else _indices(variant_indices, self.n_variants, "variant_indices")
         if path in ("$ref", "$alt", "$num_allele"):
             selected = np.arange(self.n_variants, dtype=np.int64) if indices is None else indices
@@ -600,59 +423,6 @@ class PortableMetadataReader:
         self._metadata_reads += 1
         self._metadata_seconds += time.perf_counter() - started
         return values
-
-    def annotation_cache_source(self, fields):
-        """Bind optional derived masks to authenticated original annotations.
-
-        This verifies the files without decoding strings. Repeated requests use
-        the existing identity-bracketed verification, not another content scan.
-        Unchecked readers cannot authorize persistent annotation reuse.
-        """
-        if not self._verify_checksums:
-            self._annotation_cache_metrics["disabled_unverified_source"] = True
-            return None
-        names = set()
-        def files(spec):
-            if "file" in spec:
-                names.add(spec["file"])
-            for value in spec.values():
-                if isinstance(value, dict):
-                    files(value)
-        selected = sorted(set(fields))
-        for field in selected:
-            if field not in self.manifest["fields"]:
-                return None  # The original selector reports a missing field.
-            files(self.manifest["fields"][field])
-        names = tuple(sorted(names))
-        def validate():
-            for name in names:
-                self._verify(name)
-        validate()
-        return dict(directory=self.directory / ".candidate_annotations",
-            binding=dict(metadata_manifest_sha256=self._metadata_manifest_sha256,
-                genotype_manifest_sha256=self.manifest["genotype_manifest_sha256"],
-                n_variants=self.n_variants,
-                fields={field:self.manifest["fields"][field] for field in selected},
-                files={name:self.manifest["files"][name] for name in names}),
-            validate=validate, metrics=self._annotation_cache_metrics)
-
-    @property
-    def reader_metadata(self):
-        manifest_checksum = _sha(self.directory / "manifest.json")
-        return dict(backend="portable_metadata_mmap", original_genotype_required=False,
-            original_genotype_sdk_imported=False, genotype_sdk_fallback_count=0,
-            metadata_reads=self._metadata_reads, metadata_read_seconds=self._metadata_seconds,
-            metadata_utf8_index_requests=dict(self._utf8_index_metrics),
-            metadata_checked_files=self._checked_files,
-            metadata_checksum_verification_seconds=self._verification_seconds,
-            metadata_checksums_enabled=self._verify_checksums,
-            annotation_cache=dict(self._annotation_cache_metrics,
-                metrics_scope="reader lifetime; mapped_bytes is cumulative file size, not peak RAM"),
-            metadata_checksum_process_delta={key: value-self._sha_baseline[key]
-                for key, value in _SHA_METRICS.items()},
-            metadata_checksum_metrics_scope="process cumulative delta since this reader opened",
-            genotype_manifest_sha256=self.manifest["genotype_manifest_sha256"],
-            metadata_manifest_sha256=manifest_checksum)
 
     def close(self):
         if self._closed:
@@ -671,92 +441,3 @@ class PortableMetadataReader:
 
     def __exit__(self, *_):
         self.close()
-
-
-class PortableGenotypeReader(CachedGenotypeAdapter):
-    """Standalone validated chromosome reader with mature Single packing.
-
-    ``supports_resident_minor_blocks`` advertises lossless CUDA dosage
-    materialization without a native genotype SDK. The pipeline still admits each
-    gene's storage and decoder workspace before selecting this route.
-    """
-    supports_resident_minor_blocks = True
-
-    def __init__(self, container_directory, metadata_directory=None, *, device="cuda:0",
-                 compact_cache_bytes=64 * 2**20, verify_checksums=True,
-                 prepared_cache_directory=None, prepared_cache_max_bytes=64 * 2**30,
-                 prefetch_depth=0, prefetch_memory_bytes=256 * 2**20,
-                 prefetch_processes=0):
-        cache = Path(container_directory)
-        metadata = PortableMetadataReader(metadata_directory or cache / "metadata", cache,
-                                          verify_checksums=verify_checksums)
-        container = None
-        try:
-            container = Container(cache)
-            if not np.array_equal(container.samples, metadata._array(metadata.manifest["source_sample_rows"])):
-                raise ValueError("portable metadata/cache source sample order differs")
-            # Container already proved its original physical axis checksum.
-            # Rebind only the adapter facade to portable population positions;
-            # CSR exception rows, counts and immutable streams are unchanged.
-            class LogicalContainer:
-                complete = True
-
-                def __init__(self, original):
-                    self.original = original
-                    self.samples = np.arange(len(original.samples), dtype=np.int64)
-                    self.samples.flags.writeable = False
-                    self.index, self.manifest = original.index, original.manifest
-
-                def read_frame(self, index):
-                    return self.original.read_frame(index)
-
-                def close(self):
-                    self.original.close()
-
-            prepared_cache = None
-            process_descriptor = None
-            if prepared_cache_directory is not None:
-                from .cohort_compact_cache import CohortCompactCache
-                # Bind physical population, logical sample axis and exact decoder
-                # semantics. Changing a model alone does not invalidate compact
-                # genotype data; changing samples or requested variants does.
-                import hashlib
-                from . import adapter_fast, sparse_decode_fast
-                from .. import genotype
-                digest = hashlib.sha256()
-                for module in (adapter_fast, sparse_decode_fast, genotype):
-                    digest.update(Path(module.__file__).read_bytes())
-                source_binding = dict(schema_version=1,
-                    genotype_manifest=container.manifest,
-                    metadata_manifest_sha256=hashlib.sha256(
-                        (metadata.directory / "manifest.json").read_bytes()).hexdigest(),
-                    decoder_semantics_sha256=digest.hexdigest())
-                prepared_cache = CohortCompactCache(prepared_cache_directory, source_binding,
-                    max_bytes=prepared_cache_max_bytes)
-                process_descriptor = dict(container_directory=str(cache.resolve()),
-                    metadata_directory=str(metadata.directory.resolve()),
-                    compact_cache_bytes=compact_cache_bytes, verify_checksums=verify_checksums,
-                    prepared_cache_directory=str(Path(prepared_cache_directory).resolve()),
-                    prepared_cache_max_bytes=prepared_cache_max_bytes,
-                    source_binding=source_binding)
-            super().__init__(metadata, LogicalContainer(container), device=device,
-                             compact_cache_bytes=compact_cache_bytes, own_reader=True,
-                             prepared_cache=prepared_cache, prefetch_depth=prefetch_depth,
-                             prefetch_memory_bytes=prefetch_memory_bytes,
-                             prefetch_processes=prefetch_processes,
-                             process_descriptor=process_descriptor)
-            if prepared_cache is not None:
-                prepared_cache.metrics = self._metrics
-        except BaseException:
-            if container is not None:
-                container.close()
-            metadata.close()
-            raise
-
-    @property
-    def _stage_profiler(self):
-        return getattr(self._reader, "_stage_profiler", None)
-
-    @_stage_profiler.setter
-    def _stage_profiler(self, value):
-        self._reader._stage_profiler = value

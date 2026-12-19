@@ -1,5 +1,4 @@
-"""Command-line access to the public WGS workflow."""
-from .run import main
+from .fast_glm.workflow import main
 
 if __name__ == "__main__":
     main()

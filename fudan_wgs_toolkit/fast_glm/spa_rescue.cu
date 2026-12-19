@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Last-resort FP64 Bernoulli SPA for already projected columns only.
-// Uses STAAR's modified-normal tail, with the support extension, scaling
-// and convergence certificate of fudan_wgs_toolkit.binary.binary_spa.
+// Uses STAAR's modified-normal tail with adaptive support bounds,
+// scaling and a residual check for the saddlepoint equation.
 #include <cuda_runtime.h>
 #include <cmath>
 

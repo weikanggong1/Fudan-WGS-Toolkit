@@ -350,7 +350,7 @@ def _verify_completed_journal(runner,record):
 
 
 def parallel_stage(runner, api, name, commands, outputs, budget, *, poll_seconds=.25):
-    """Thin source37 adapter. Drained roots are removed and never queried again.
+    """Run independent commands on disjoint CPUs under one host budget.
 
     Uses the existing original-HC session cleanup only for a still verified
     UID/start/SID lease. Unknown leases are recorded; no signal is guessed.
@@ -371,7 +371,11 @@ def parallel_stage(runner, api, name, commands, outputs, budget, *, poll_seconds
     limits=api.stage_module._limits();future=budget['prospective_total_gib']
     need(future*GIB<=runner.budget and limits['admission_available_bytes']>=future*GIB+runner.reserve,'whole cohort is not admitted',MemoryError)
     need(set().union(*map(set,budget['cpu_sets']))<=runner.cpuset,'worker escaped the same task CPU set',ValueError)
-    directory.mkdir(parents=True);began=time.monotonic();leases=[];active=[];streams=[];exits=[None]*len(commands);peak=None;record={'stage':name,'commands':commands,'started_utc':api.stage_module._utc(),'status':'running','concurrent_original_JVMs':len(commands),'budget':budget,'actual_waits':[]}
+    directory.mkdir(parents=True);began=time.monotonic();leases=[];active=[];streams=[];exits=[None]*len(commands);peak=None
+    record={'stage':name,'commands':commands,'started_utc':api.stage_module._utc(),
+            'status':'running','concurrent_processes':len(commands),
+            'concurrent_original_JVMs':len(commands) if 'heap_gib_per_worker' in budget else 0,
+            'budget':budget,'actual_waits':[]}
     api.atomic(directory/'started.private.json',record)
     try:
         for i,command in enumerate(commands):
@@ -390,7 +394,7 @@ def parallel_stage(runner, api, name, commands, outputs, budget, *, poll_seconds
                     need(not owned_members(lease,api),'HC root exited before its owned session drained')
                     exits[i]=lease.process.wait();lease.drained=True;active.remove((i,lease))
                     record['actual_waits'].append({'pid':lease.process.pid,'start':lease.start,'sid':lease.sid,'uid':lease.uid,'returncode':exits[i],'session_drained_before_lease_release':True})
-                    need(exits[i]==0,'one original HC worker exited nonzero')
+                    need(exits[i]==0,'one original HC worker exited nonzero' if name.startswith('HC') or name.startswith('HaplotypeCaller') else f'{name} worker {i} exited nonzero, see private stage log')
             if active:
                 peak=max(peak or 0,monitor(runner,api,[lease for i,lease in active],future));time.sleep(poll_seconds)
         command_wall=time.monotonic()-began;hash_began=time.monotonic();checked=[api.bound(p) for p in outputs]

@@ -7,15 +7,19 @@ dependencies:
   - python=3.10
   - pytorch=2.5.1
   - pytorch-cuda=11.8
-  - torchtriton=3.1
+  - cuda-nvcc=11.8
+  - cuda-cudart-dev=11.8
+  - gxx_linux-64=11
+  - openssl
+  - zstd
+  - zstandard>=0.22
   - pandas>=1.4
   - numpy=1.26
   - scipy=1.13
-  - zstandard>=0.22
+  - pyarrow>=12
+  - threadpoolctl>=3.1
   - pip
-  - setuptools
+  - setuptools>=68
   - wheel
-  - git
-  - pytest
   - pip:
       - -e .

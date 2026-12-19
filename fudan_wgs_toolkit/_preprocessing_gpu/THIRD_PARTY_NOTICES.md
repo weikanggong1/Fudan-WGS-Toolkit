@@ -23,8 +23,5 @@ source bundle. Install external dependencies through Conda and retain their
 licenses. The builder links the environment's dynamic CUDA runtime; it does not
 redistribute CUDA SDK/runtime files or change their licensing terms.
 
-The original GKL 0.8.6 public test fixture is optional, remains external, and is
-accepted only at SHA-256
-598c5a3cedb9aaa10a0da258a9d6272ef51e4b59262dea90293fe0c6d9a86244.
 The project does not bundle the independently mentioned gpuPairHMM project or
 use its implementation in this backend.

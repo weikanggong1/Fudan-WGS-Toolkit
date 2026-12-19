@@ -50,6 +50,10 @@ def _phred(g, j):
         return None
     phred = g.anno[j["start"]:j["stop"]]
     require(np.all(phred >= 0.), "negative or missing PHRED weight")
+    if np.isinf(phred).any():
+        names = g.annotation_names
+        allowed = np.asarray([k == "aPC.LocalDiversity(-)" for k in names])
+        require(np.isfinite(phred[:, ~allowed]).all(), "infinite input PHRED weight")
     return phred
 
 

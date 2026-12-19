@@ -3,8 +3,6 @@ package com.intel.gkl.pairhmm;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -48,23 +46,6 @@ public class IntelPairHmm implements PairHMMNativeBinding {
     private long cudaLibraryLoadNanoseconds, cudaContextCreateNanoseconds;
     private JarIdentity verifiedIdentity;
     private String verificationMode="not_used", bindingSha256="";
-    private static final long CAPTURE_BYTE_LIMIT=16L*1024*1024;
-    private Path captureMaxPath;
-    private CaptureBuffer largestCapture;
-    private long observedMaxCells,observedMaxPairs,retainedCells,retainedPairs,captureReplacements,captureCloneNanoseconds,captureWriteNanoseconds;
-
-    private static final class CaptureBuffer extends ByteArrayOutputStream {
-        CaptureBuffer() { super((int)CAPTURE_BYTE_LIMIT); }
-        @Override public synchronized void write(int value) {
-            if(count==buf.length)throw new IllegalStateException("Capture buffer bound exceeded");
-            super.write(value);
-        }
-        @Override public synchronized void write(byte[] bytes,int offset,int length) {
-            if(length>buf.length-count)throw new IllegalStateException("Capture buffer bound exceeded");
-            super.write(bytes,offset,length);
-        }
-    }
-
     /** Linux stat identity, with exact integer nanoseconds (no JSON doubles). */
     private static final class JarIdentity {
         final Path path;
@@ -162,11 +143,6 @@ public class IntelPairHmm implements PairHMMNativeBinding {
     @Override public synchronized boolean load(File temporaryDirectory) {
         if (loaded) return true;
         if (!mode.equals("auto") && !mode.equals("forceGPU")) throw new IllegalArgumentException("Explicit fnit.pairhmm.mode=auto or forceGPU is required");
-        String captureConfigured=System.getProperty("fnit.pairhmm.captureMax");
-        if(captureConfigured!=null) {
-            captureMaxPath=Paths.get(captureConfigured);
-            if(!captureMaxPath.isAbsolute() || Files.exists(captureMaxPath))throw new IllegalArgumentException("Maximum real batch capture requires a new absolute private path");
-        }
         if (mode.equals("auto")) {
             minGpuPairs=Long.parseLong(System.getProperty("fnit.pairhmm.gpuMinPairs", "0"));
             minGpuCells=Long.parseLong(System.getProperty("fnit.pairhmm.gpuMinDpCells", "0"));
@@ -231,8 +207,6 @@ public class IntelPairHmm implements PairHMMNativeBinding {
         for(HaplotypeDataHolder h:haps) { if(h==null || h.haplotypeBases==null || h.haplotypeBases.length<1) throw new IllegalArgumentException("Empty haplotype"); hapLengths=Math.addExact(hapLengths,h.haplotypeBases.length); }
         long cells=Math.multiplyExact(readLengths,hapLengths), pairs=output.length;
         if(pairs==0) return;
-        observedMaxCells=Math.max(observedMaxCells,cells);observedMaxPairs=Math.max(observedMaxPairs,pairs);
-        captureMaximum(reads,haps,cells,pairs,readLengths,hapLengths);
         boolean gpu=mode.equals("forceGPU") || (!settings.useDoublePrecision && pairs>=minGpuPairs && cells>=minGpuCells);
         if(gpu) {
             ensureCuda();
@@ -253,12 +227,6 @@ public class IntelPairHmm implements PairHMMNativeBinding {
         RuntimeException problem=null;
         try {
             checkOriginalIdentity();
-            if(largestCapture!=null) {
-                long started=System.nanoTime();
-                try(java.io.OutputStream output=Files.newOutputStream(captureMaxPath,StandardOpenOption.CREATE_NEW)) { largestCapture.writeTo(output); }
-                catch(IOException error) { throw new IllegalStateException("Cannot write maximum actual batch capture",error); }
-                finally { captureWriteNanoseconds=System.nanoTime()-started; }
-            }
             audit("completed");
         } catch(RuntimeException error) { problem=error; }
         try { if(original!=null) original.done(); } catch(RuntimeException error) { if(problem==null)problem=error;else problem.addSuppressed(error); }
@@ -267,29 +235,10 @@ public class IntelPairHmm implements PairHMMNativeBinding {
         if(problem!=null)throw problem;
     }
 
-    private void captureMaximum(ReadDataHolder[] reads,HaplotypeDataHolder[] haps,long cells,long pairs,long readLengths,long hapLengths) {
-        if(captureMaxPath==null || (cells<retainedCells || (cells==retainedCells && pairs<=retainedPairs)))return;
-        long bytes=Math.addExact(16L,Math.addExact(Math.multiplyExact(4L,(long)reads.length+haps.length),Math.addExact(Math.multiplyExact(5L,readLengths),hapLengths)));
-        if(bytes>CAPTURE_BYTE_LIMIT || pairs>1000000L)return;
-        long started=System.nanoTime();
-        try {
-            if(largestCapture==null)largestCapture=new CaptureBuffer();
-            largestCapture.reset();
-            try(DataOutputStream stream=new DataOutputStream(largestCapture)) {
-                stream.writeLong(0x464e495450484d31L);stream.writeInt(reads.length);stream.writeInt(haps.length);
-                for(ReadDataHolder r:reads) { stream.writeInt(r.readBases.length);stream.write(r.readBases);stream.write(r.readQuals);stream.write(r.insertionGOP);stream.write(r.deletionGOP);stream.write(r.overallGCP); }
-                for(HaplotypeDataHolder h:haps) { stream.writeInt(h.haplotypeBases.length);stream.write(h.haplotypeBases); }
-            }
-            if(largestCapture.size()!=bytes)throw new IllegalStateException("Capture serialized size differs");
-            retainedCells=cells;retainedPairs=pairs;++captureReplacements;
-        } catch(IOException error) { throw new IllegalStateException("Cannot retain bounded actual batch",error); }
-        finally { captureCloneNanoseconds+=System.nanoTime()-started; }
-    }
-
     private void audit(String event) {
         String configured=System.getProperty("fnit.pairhmm.audit");
         if(configured==null || !Paths.get(configured).isAbsolute()) throw new IllegalArgumentException("Absolute private audit required");
-        String json="{\"provider\":\"FNIT_ADAPTIVE_PAIRHMM_CANDIDATE\",\"context_id\":"+contextId+",\"event\":\""+event+"\",\"mode\":\""+mode+"\",\"gpu_initialized\":"+(context!=0)+",\"original_GKL_child_loader\":"+(original!=null)+",\"cpu_calls\":"+cpuCalls+",\"gpu_calls\":"+gpuCalls+",\"cpu_pairs\":"+cpuPairs+",\"gpu_pairs\":"+gpuPairs+",\"cpu_dp_cells\":"+cpuCells+",\"gpu_dp_cells\":"+gpuCells+",\"gpu_min_pairs\":"+minGpuPairs+",\"gpu_min_dp_cells\":"+minGpuCells+",\"original_jar_verification_mode\":\""+verificationMode+"\",\"original_jar_binding_sha256\":\""+bindingSha256+"\",\"setup_nanoseconds\":{\"original_jar_authentication\":"+jarVerifyNanoseconds+",\"original_class_construct\":"+originalConstructNanoseconds+",\"original_native_load\":"+originalLoadNanoseconds+",\"original_initialize\":"+originalInitializeNanoseconds+",\"CUDA_library_load\":"+cudaLibraryLoadNanoseconds+",\"CUDA_context_create\":"+cudaContextCreateNanoseconds+"},\"maximum_actual_batch\":{\"enabled\":"+(captureMaxPath!=null)+",\"byte_limit\":"+CAPTURE_BYTE_LIMIT+",\"observed_max_dp_cells\":"+observedMaxCells+",\"observed_max_pairs\":"+observedMaxPairs+",\"retained_dp_cells\":"+retainedCells+",\"retained_pairs\":"+retainedPairs+",\"retained_bytes\":"+(largestCapture==null?0:largestCapture.size())+",\"retained_replacements\":"+captureReplacements+",\"clone_nanoseconds\":"+captureCloneNanoseconds+",\"write_nanoseconds\":"+captureWriteNanoseconds+"},\"native\":"+(context==0?"null":statsNative(context))+"}\n";
+        String json="{\"provider\":\"FNIT_ADAPTIVE_PAIRHMM_CANDIDATE\",\"context_id\":"+contextId+",\"event\":\""+event+"\",\"mode\":\""+mode+"\",\"gpu_initialized\":"+(context!=0)+",\"original_GKL_child_loader\":"+(original!=null)+",\"cpu_calls\":"+cpuCalls+",\"gpu_calls\":"+gpuCalls+",\"cpu_pairs\":"+cpuPairs+",\"gpu_pairs\":"+gpuPairs+",\"cpu_dp_cells\":"+cpuCells+",\"gpu_dp_cells\":"+gpuCells+",\"gpu_min_pairs\":"+minGpuPairs+",\"gpu_min_dp_cells\":"+minGpuCells+",\"original_jar_verification_mode\":\""+verificationMode+"\",\"original_jar_binding_sha256\":\""+bindingSha256+"\",\"setup_nanoseconds\":{\"original_jar_authentication\":"+jarVerifyNanoseconds+",\"original_class_construct\":"+originalConstructNanoseconds+",\"original_native_load\":"+originalLoadNanoseconds+",\"original_initialize\":"+originalInitializeNanoseconds+",\"CUDA_library_load\":"+cudaLibraryLoadNanoseconds+",\"CUDA_context_create\":"+cudaContextCreateNanoseconds+"},\"native\":"+(context==0?"null":statsNative(context))+"}\n";
         synchronized(IntelPairHmm.class) { try { Files.write(Paths.get(configured),json.getBytes(StandardCharsets.UTF_8),StandardOpenOption.CREATE,StandardOpenOption.APPEND); } catch(IOException error) { throw new IllegalStateException("Cannot write adaptive provider audit",error); } }
     }
 

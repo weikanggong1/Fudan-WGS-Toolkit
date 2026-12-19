@@ -52,25 +52,6 @@ extern "C" int cross_gram(int n, int m, const int64_t* ptr, const int32_t* idx,
  } catch(...) { return 4; }
 }
 
-// Mean-imputed two weight channels for each variable-size set, column-major input.
-extern "C" int burdens(int n,int m,const int64_t* ptr,const int32_t* idx,
-                       const uint8_t* state,const double* maf,double* output) {
-    double *b=output+n;
-    std::fill_n(output,int64_t(2)*n,0.);
-    const int64_t base=ptr[0];
-    for(int j=0;j<m;j++){
-        const double w=25.*std::pow(1.-maf[j],24.);
-        for(int64_t k=ptr[j]-base;k<ptr[j+1]-base;k++){
-            int row=idx[k];
-            if((unsigned)row>=(unsigned)n||state[k]<1||state[k]>3)return 1;
-            const double g=state[k]==3?2*maf[j]:double(state[k]);
-            output[row]+=w*g;
-            b[row]+=g;
-        }
-    }
-    return 0;
-}
-
 // Scatter adds into caller-owned CUDA rows, so reject malformed native
 // columns before they can be copied to the device.
 extern "C" int check_columns(int n,int m,const int64_t* ptr,const int32_t* idx,
@@ -104,6 +85,23 @@ extern "C" int weighted_burdens(int n,int m,int channels,const int64_t* ptr,
             #pragma omp simd
             for(int z=0;z<channels;z++) dst[z]+=dose*w[z];
         }
+    }
+    return 0;
+}
+
+// Check packed minor dosages, including missing counts, in one sparse pass.
+extern "C" int check_single(int n,int m,const int64_t* ptr,const int32_t* idx,
+                           const uint8_t* state,const int64_t* mac,const int64_t* missing) {
+    for (int j=0; j<m; j++) {
+        int last=-1;
+        int64_t count=0, absent=0;
+        for (int64_t k=ptr[j]; k<ptr[j+1]; k++) {
+            if (idx[k]<=last || idx[k]>=n || state[k]<1 || state[k]>3) return 1;
+            last=idx[k];
+            if (state[k]==3) ++absent;
+            else count+=state[k];
+        }
+        if (count!=mac[j] || absent!=missing[j]) return 2;
     }
     return 0;
 }

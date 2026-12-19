@@ -1,7 +1,6 @@
 # Source and license
 
-The adapter and comparator are project code under the repository GPL-3.0 license.
-The comparator reuses the project's complete-record/report comparison code.
+The adapter is project code under the repository GPL-3.0 license.
 No GATK, HTSJDK or Picard binary or upstream implementation is bundled. No
 reference sequence, known-site resource, raw read, participant identity or locus
 output is included.
@@ -48,15 +47,6 @@ Whole-route timing includes the temporary write and ApplyBQSR; queue capacity is
 a count bound, while the resource runner separately measures process-tree PSS.
 The current project Java source is SHA-256
 `8aa8f9a6f9846e51eb21e145c624f74962baf948f0fe4a489251bb6831f51465`.
-The same source passed the real 1M paired-read-prefix component test and a later
-10M paired-read-prefix public-API comparison with cold public-builder artifacts.
-All five report tables and five complete alignment-record groups matched; each
-group covered 19,983,249 records per path, including QUAL, typed AUX, tag order
-and record order. The complete VCF and independent PLINK readbacks also passed.
-The API comparison used 44 prebound 200 kb calling windows, not full-depth WGS.
-Timing, resource coverage and limitations are reported in the
-[entrypoint benchmark](../../docs/single_subj_preprocessing.md#99-v012更大真实输入的同配置完整调用).
-
 Upstream references fixed to 4.2.0.0:
 
 - [BaseRecalibrator](https://github.com/broadinstitute/gatk/blob/4.2.0.0/src/main/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BaseRecalibrator.java): original filters, engine and report construction.

@@ -1,24 +1,20 @@
-"""FP64, multi-trait tails for the unrelated Gaussian STAAR_sp variant workflow.
+"""FP64 STAAR score-tail probabilities, Cauchy combinations and mask merges.
 
-The caller supplies unscaled residual scores and complete weighted spectra,
-sharing K across outcomes. No annotation-weight channels are active in variant
-mode. The primitive formulas follow author STAAR 0.9.9 (4bbf77b). The default
-replaces the numerically unstable central saddlepoint with direct inversion.
-Set mode="reference" for the original root tolerance and moment fallback.
-No BLAS thread settings or global work buffers are changed here.
+The shared SKAT solver takes a complete spectrum per weight and a distinct
+residual variance per trait. The formulas follow STAAR 0.9.9 (4bbf77b).
 """
 from __future__ import annotations
 
 import math
 import numpy as np
 from scipy.integrate import quad
-from scipy.special import ndtr, stdtr, gammaincc
+from scipy.special import ndtr, gammaincc
 
-FIELDS = ("SKAT(1,25)", "WGS-S(1,25)", "SKAT(1,1)", "WGS-S(1,1)",
-          "Burden(1,25)", "WGS-B(1,25)", "Burden(1,1)", "WGS-B(1,1)",
-          "ACAT-V(1,25)", "WGS-A(1,25)", "ACAT-V(1,1)", "WGS-A(1,1)",
-          "ACAT-O", "WGS-O")
-BINARY_FIELDS = FIELDS[4:8] + ("WGS-B",)
+FIELDS = ("SKAT(1,25)", "STAAR-S(1,25)", "SKAT(1,1)", "STAAR-S(1,1)",
+          "Burden(1,25)", "STAAR-B(1,25)", "Burden(1,1)", "STAAR-B(1,1)",
+          "ACAT-V(1,25)", "STAAR-A(1,25)", "ACAT-V(1,1)", "STAAR-A(1,1)",
+          "ACAT-O", "STAAR-O")
+BINARY_FIELDS = FIELDS[4:8] + ("STAAR-B",)
 CENTRAL = 1e-3
 
 
@@ -53,7 +49,7 @@ def cct(p, *, binary=False):
 
 
 def binary_combine(P):
-    """Build Burden, unannotated WGS-B weights and their joint omnibus."""
+    """Build Burden, unannotated STAAR-B weights and their joint omnibus."""
     P = np.asarray(P, dtype=np.float64)
     if P.ndim != 2 or P.shape[1] != 2 or np.any((P < 0) | (P > 1)):
         raise ValueError("expected T by 2 binary raw burden probabilities")
@@ -133,7 +129,7 @@ def imhof_center(eigenvalues, q):
 
 
 def _skat(q, eig, phi, mode, audit):
-    # q is T by 2; repeat both unscaled spectra once per trait. Thresholding
+    # q is T by W. Repeat unscaled spectra once per trait. Thresholding
     # in original (phi-scaled) units can drop a different set in each trait.
     traits, weights = q.shape
     spec = phi[:,None,None]*eig[None,:,:]
@@ -206,65 +202,3 @@ def _skat(q, eig, phi, mode, audit):
         audit["max_imhof_error"] = max(audit.get("max_imhof_error",0.),max_error)
         audit["near"] = audit.get("near",0) + int(near.sum())
     return out.reshape(traits,weights)
-
-
-def continuous(U, K, phi, df, maf, n, eig, *, audit=None, mode="stable"):
-    """Return T x 14 FP64 probabilities in FIELDS order.
-
-    U[T,M] = residuals.T @ G. K[M,M] = G.T @ (I-P_X) @ G. phi[T] is
-    null residual variance and df = n-rank(X). The two eig[2,M] rows are
-    the full spectra of W K W before multiplying by phi. G is mean-imputed;
-    cMAC is computed upstream using those same dosages. All M variants must
-    already have passed the mask's rare frequency and QC filters.
-    """
-    if mode not in ("stable","reference"):
-        raise ValueError("mode must be stable or reference")
-    U, K, phi, maf, eig = (np.asarray(v,dtype=np.float64) for v in (U,K,phi,maf,eig))
-    t, m = U.shape
-    if (m < 2 or K.shape != (m,m) or phi.shape != (t,) or maf.shape != (m,)
-            or eig.shape != (2,m) or not 1 < df <= n or not np.all(phi > 0.)
-            or not np.all((maf > 0.) & (maf < .01))):
-        raise ValueError("inconsistent projected panel, degrees of freedom or mask frequencies")
-    weights = np.column_stack((25.*(1.-maf)**24,np.ones(m)))
-    squared = weights*weights
-    q = (U*U) @ squared
-    raw = np.empty((t,6))
-    raw[:,:2] = _skat(q,eig,phi,mode,audit)
-    rare = np.rint((maf*2.)*n) <= 10
-    common = ~rare
-    mixed = bool(common.any() and rare.any())
-    # Both burden variances and the ultra-rare subset's variances need just
-    # one K pass. Zeroing weights avoids a K[rare,rare] allocation.
-    B = np.column_stack((weights,weights*rare[:,None])) if mixed else weights
-    variance = np.sum(B*(K@B),axis=0)
-    if not np.all(variance > 0.):
-        raise ArithmeticError("nonpositive burden variance")
-    burden = 2.*ndtr(-np.abs(U@B)/np.sqrt(phi[:,None]*variance))
-    raw[:,2:4] = burden[:,:2]
-    if not common.any():
-        raw[:,4:] = burden[:,:2]
-    else:
-        g = U[:,common]
-        ssr = g*g/K.diagonal()[common]
-        rem = df*phi[:,None]-ssr
-        if np.any(rem <= 0.):
-            raise ArithmeticError("nonpositive residual sum of squares in ACAT-V")
-        # Author's STAAR_O uses two-sided finite residual-df t only here.
-        smallp = 2.*stdtr(df-1., -np.sqrt((df-1.)*(ssr/rem)))
-        w = squared*(np.pi**2*maf*(1.-maf))[:,None]
-        aw = w[common]
-        if mixed:
-            aw = np.vstack((aw,w[rare].mean(axis=0)))
-        normalized = aw/aw.sum(axis=0)
-        scores = _score_cauchy(smallp)
-        if mixed:
-            # The pooled MAC<=10 burden depends on its beta weight.
-            cstat = scores @ normalized[:-1]
-            cstat += _score_cauchy(burden[:,2:4])*normalized[-1]
-        else:
-            cstat = scores @ normalized
-        raw[:,4:] = _sf_cauchy(cstat)
-    out = np.empty((t,14))
-    out[:,:12:2] = out[:,1:12:2] = raw
-    out[:,12] = out[:,13] = cct(raw)
-    return out

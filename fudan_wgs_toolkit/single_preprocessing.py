@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from ._preprocessing_io import atomic, bound, digest, identity, vcf_oracle, verify_and_split_plink
+from ._preprocessing_io import atomic, bind_outputs, bound, digest, identity, vcf_oracle, verify_and_split_plink
 
 
 def _utc():
@@ -361,7 +361,9 @@ class _Runner:
         plan=root/'plan.private.json'
         if plan.exists():
             previous=json.loads(plan.read_text())
-            if not resume or previous != config:
+            # The HC planner uses tuples for CPU partitions. Compare the same
+            # JSON representation on both sides of the persisted plan.
+            if not resume or previous != json.loads(json.dumps(config,allow_nan=False)):
                 raise ValueError('Existing output requires resume=True with identical source, tools, inputs and options')
         else:
             if resume:
@@ -371,20 +373,28 @@ class _Runner:
     def tool(self,name):
         return str(self.prefix/'bin'/name)
 
-    def gatk(self,name,*args,heap_gib=4):
-        cpus=len(self.cpuset)
+    def gatk(self,name,*args,heap_gib=4,active_cpus=None):
+        cpus=active_cpus or len(self.cpuset)
         return [self.tool('gatk'),'--java-options',
                 f'-Xmx{heap_gib}g -XX:ActiveProcessorCount={cpus} -XX:ParallelGCThreads=1 -Djava.io.tmpdir={self.root}/tmp',
                 name,*map(str,args)]
 
     def stage(self,name,commands,outputs,future_gib=1):
+        """Admit a serial estimate in GiB or a concurrent CPU and memory plan."""
+        if isinstance(future_gib,dict):
+            from . import _preprocessing_io
+            from ._preprocessing_hc_parallel import Api37, parallel_stage
+            api=Api37.checked(sys.modules[__name__],_preprocessing_io)
+            return parallel_stage(self,api,name,commands,outputs,future_gib)
         directory=self.root/'stages'/name
         receipt=directory/'complete.private.json'
         if receipt.exists():
             saved=json.loads(receipt.read_text())
-            if saved['commands'] != commands:
-                raise ValueError('Resume command changed')
-            if any(bound(x['path']) != x for x in saved['outputs']):
+            if (saved.get('commands') != commands or saved.get('stage') != name
+                    or saved.get('status') != 'complete'
+                    or saved.get('exit_codes') != [0]*len(commands)):
+                raise ValueError('Resume command or successful exit record changed')
+            if saved.get('outputs') != bind_outputs(outputs, len(self.cpuset)):
                 raise ValueError('Committed output changed')
             self.events.append(saved)
             return saved
@@ -426,7 +436,7 @@ class _Runner:
                     process=None
             command_wall=time.monotonic()-began
             hashing_started=time.monotonic()
-            checked=[bound(p) for p in outputs]
+            checked=bind_outputs(outputs, len(self.cpuset))
             hashing_wall=time.monotonic()-hashing_started
             if any(x['size']==0 for x in checked):
                 raise RuntimeError('Stage produced an empty required output: '+name)
@@ -486,16 +496,17 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
 
     ``known_sites`` is a sequence of exactly three reference-matched indexed VCFs.
     Defaults cover the complete reference for calling and autosomes for PLINK.
-    ``intervals`` explicitly selects a small calling/QC benchmark; it is never
-    described as a complete genome. All paths and command logs remain private.
+    ``intervals`` restricts calling and coverage QC to the selected intervals.
+    All paths and command logs remain private.
     CUDA replaces PairHMM only; no GPU speedup is assumed or silently reported.
     Optional ``gatk_source_patch_assets`` uses a separately committed original
     GATK 4.2.0.0 source overlay only for BQSR training, with a same-JVM class audit.
     None retains the existing original/parallel adapter selection.
     haplotypecaller_workers=None selects 2..3 original CPU
     HC JVMs only when their summed heaps/nonheap/controller fit one shared
-    budget. 1 explicitly preserves the original serial command. This candidate
-    still requires the separate whole-contig scientific/performance gate.
+    budget. 1 explicitly preserves the original serial command. On four or
+    more CPUs with >=13 GiB, coverage and shared alignment/insert QC run
+    concurrently, each on a separate subset of the assigned CPUs.
     """
     started=time.monotonic()
     if haplotypecaller_workers is not None and (type(haplotypecaller_workers) is not int or not 1<=haplotypecaller_workers<=3):
@@ -510,13 +521,13 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         raise ValueError('sample_id must be a nonzero whitespace-free identifier')
     if not isinstance(known_sites,(list,tuple)) or len(known_sites)!=3:
         raise ValueError('Supply exactly three explicit known-site VCF paths')
-    if aligner not in ('bwa','bwa-mem2') or pairhmm_backend not in ('cpu','cuda') or qc_mode not in ('shared','separate') or bqsr_input not in ('cram','bam'):
+    if aligner not in ('bwa','bwa-mem2') or pairhmm_backend not in ('cpu','cuda') or qc_mode not in ('shared','separate') or bqsr_input!='cram':
         raise ValueError('Unsupported aligner, PairHMM, QC or BQSR mode')
     if bwa_source_patch_assets is not None and aligner!='bwa':
         raise ValueError('BWA source assets require aligner=bwa')
-    if bqsr_input=='bam':
-        raise ValueError('BAM BQSR mode is not yet released; use original CRAM semantics')
     selected_intervals=[] if intervals is None else list(intervals)
+    if intervals is not None and not selected_intervals:
+        raise ValueError('Use intervals=None for whole-reference calling or supply at least one interval')
     if any(not isinstance(x,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+:[1-9][0-9]*-[1-9][0-9]*',x) for x in selected_intervals):
         raise ValueError('intervals must contain explicit contig:start-end strings')
     root=Path(output_dir).resolve()
@@ -577,7 +588,15 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if type(cleaning_threads) is not int or not 1<=cleaning_threads<=min(16,threads):
             raise ValueError('fastp_threads must be 1..min(16, CPU budget); None explicitly enables parallel cleaning')
         os.sched_setaffinity(0,set(cpus))
-        budget=host_memory_limit_gib if host_memory_limit_gib is not None else min(64,limits['admission_available_bytes']/2**30-host_memory_reserve_gib)
+        budget=host_memory_limit_gib
+        if budget is None:
+            plan=root/'plan.private.json'
+            # Reuse the committed auto ceiling. Every new launch still needs
+            # live headroom; free RAM fluctuates between invocations.
+            if resume and plan.is_file():
+                budget=json.loads(plan.read_text())['host_memory_limit_gib']
+            else:
+                budget=min(64,limits['admission_available_bytes']/2**30-host_memory_reserve_gib)
         if not all(isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x) and x>0 for x in (budget,host_memory_reserve_gib,gpu_memory_limit_gib)) or budget<12:
             raise ValueError('Host budget must be at least 12 GiB; all budgets/reserves must be finite positive numbers')
         reads=[str(Path(x).resolve(strict=True)) for x in (read1,read2)]
@@ -588,6 +607,16 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         sites=[Path(x).resolve(strict=True) for x in known_sites]
         if len(set(sites))!=3:raise ValueError('Supply three different known-site VCF files')
         reference_index=[Path(str(reference)+'.fai'),reference.with_suffix('.dict')]
+        if selected_intervals:
+            lengths={}
+            for row in reference_index[0].read_text().splitlines():
+                sn,ln,*_=row.split('\t')
+                lengths[sn]=int(ln)
+            for region in selected_intervals:
+                contig, span = region.split(':')
+                left, right = map(int,span.split('-'))
+                if not 1 <= left <= right <= lengths.get(contig,0):
+                    raise ValueError('Calling interval outside the reference dictionary')
         bwa_assets=None;bwa_asset_record=None
         if bwa_source_patch_assets is not None:
             from .build_preprocessing_bwa import validate_bwa_assets
@@ -701,7 +730,11 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 binaries['bqsr_'+key]=bound(bqsr_assets[key])
             manifest=json.loads(bqsr_manifest.read_text())
             source_files += [bqsr_helper,bqsr_manifest,*[bqsr_package/path for path in manifest['files']]]
-        from ._preprocessing_hc_parallel import select_workers,Unsupported
+        from . import _preprocessing_io as hc_io
+        from ._preprocessing_hc_parallel import (Api37, Scope, Unsupported, budget_plan,
+            run_haplotypecaller, select_workers)
+        stage_api=Api37.checked(sys.modules[__name__],hc_io)
+        qc_budget=budget_plan(cpus,budget,4,2) if qc_mode=='shared' and threads>=4 and budget>=13 else None
         hc_heap=min(8,max(4,int(budget/3)))
         hc_capacity=None;hc_fallback_reason=None;hc_guard_assets=None
         if pairhmm_backend!='cpu' or intervals is not None:
@@ -788,14 +821,14 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 if digest(gpu_assets[key])!=expected:raise ValueError('GPU build artifact SHA changed')
                 binaries['gpu_'+key]=bound(gpu_assets[key])
             source_files += [Path(__file__).with_name('build_preprocessing_gpu.py'),Path(__file__).with_name('_preprocessing_gpu')/'source_manifest.json',Path(__file__).with_name('_preprocessing_gpu')/'evidence.py']
-        config=dict(schema=1,sample_id=sample_id,inputs=inputs,tools=binaries,
+        config=dict(schema=2,sample_id=sample_id,inputs=inputs,tools=binaries,
             source_sha256={p.relative_to(Path(__file__).parent).as_posix():digest(p) for p in source_files},cpu_affinity=cpus,fastp_threads=cleaning_threads,
             host_memory_limit_gib=budget,host_memory_reserve_gib=host_memory_reserve_gib,
             aligner=aligner,index_prefix=str(idx),pairhmm_backend=pairhmm_backend,
             gpu_uuid=gpu_uuid,gpu_memory_limit_gib=gpu_memory_limit_gib,
             gpu_build_dir=str(Path(gpu_build_dir).resolve()) if gpu_build_dir else None,
             intervals=selected_intervals,qc_mode=qc_mode,bqsr_input=bqsr_input,
-            qc_exit_fix=qc_exit_fix,
+            qc_exit_fix=qc_exit_fix,concurrent_qc=qc_budget is not None,
             runtime_build_dir=str(Path(runtime_build_dir).resolve()) if runtime_build_dir else None,
             bqsr_mode=bqsr_mode,selected_bqsr_mode=selected_bqsr_mode,bqsr_workers=training_workers,
             bqsr_build_dir=str(Path(bqsr_build_dir).resolve()) if bqsr_build_dir else None,
@@ -820,14 +853,18 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         (root/'tmp').mkdir(exist_ok=True)
         files=root/'files';files.mkdir(exist_ok=True)
         gatk=run.gatk
-        def qc(name,*args):
-            original=gatk(name,*args)
+        def qc(name,*args,active_cpus=None):
+            original=gatk(name,*args,active_cpus=active_cpus)
             if qc_assets is None:return original
             import shlex
             from ._preprocessing_runtime import qc_argv
             return qc_argv(qc_assets,name,*original[4:],java_options=shlex.split(original[2]))
         clean1,clean2=files/'clean_1.fq.gz',files/'clean_2.fq.gz'
-        if shutil.disk_usage(root).free < sum(Path(p).stat().st_size for p in reads)*8+10*2**30:
+        staged_bytes=0
+        if resume:
+            staged_bytes=sum(p.stat().st_size for p in files.iterdir() if p.is_file())
+        if (not (root/'complete.private.json').exists()
+                and shutil.disk_usage(root).free+staged_bytes < sum(Path(p).stat().st_size for p in reads)*8+10*2**30):
             raise OSError('Insufficient free storage for conservative FASTQ/intermediate staging reserve')
         dictionary=files/'reference.recomputed.dict'
         if reference_assets is None:
@@ -849,7 +886,9 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             raise ValueError('FASTA sequence content differs from the input dictionary')
         fai=[tuple(line.split('\t')[:2]) for line in Path(str(reference)+'.fai').read_text().splitlines()]
         if fai != [row[:2] for row in sequences(dictionary)]:raise ValueError('FAI differs from actual reference sequences')
-        run.stage('raw_gzip_integrity',[[run.tool('gzip'),'-t','--',*reads]],[],1)
+        run.stage('raw_gzip_integrity',
+            [[run.tool('gzip'),'-t','--',path] for path in reads],[],
+            dict(cpu_sets=[[cpu] for cpu in cpus[:2]],prospective_total_gib=1))
         fastp_command=[run.tool('fastp'),'-i',reads[0],'-I',reads[1],'-o',str(clean1),'-O',str(clean2),'-j',str(files/'fastp.json'),'-h',str(files/'fastp.html'),'-w',str(cleaning_threads)]
         if fastp_assets is not None:
             from .build_preprocessing_fastp import fastp_argv
@@ -922,27 +961,46 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         # Actual original HC command, including its existing Xms, is fixed above.
         # CUDA/interval paths remain unchanged; this module only selects original
         # CPU whole-contig JVM scheduling and performs complete output readback.
-        from . import _preprocessing_io as hc_io
-        from ._preprocessing_hc_parallel import Api37,Scope,run_haplotypecaller
-        hc_execution=run_haplotypecaller(run,Api37.checked(sys.modules[__name__],hc_io),hc,
+        hc_execution=run_haplotypecaller(run,stage_api,hc,
             [gvcf,Path(str(gvcf)+'.tbi')],bam=recal,reference=reference,threads=threads,
             requested_workers=haplotypecaller_workers,guard_assets=hc_guard_assets,
             scope=Scope(intervals=intervals,backend=pairhmm_backend),
             bgzip_binding=binaries.get('bgzip'),tabix_binding=binaries.get('tabix'),
             fallback_reason=hc_fallback_reason)
-        # Preserve WGS coverage semantics; small benchmark intervals restrict only
-        # this explicit benchmark. The other two tools share one SAM traversal.
+        # Coverage and alignment QC read the same indexed BAM independently.
         wgs=files/'wgs_metrics.txt'
         wgsargs=[]
         if selected_intervals:
             interval_list=files/'qc.interval_list'
-            interval_list.write_text(reference.with_suffix('.dict').read_text()+''.join(x.split(':')[0]+'\t'+x.split(':')[1].replace('-','\t')+'\t+\twindow'+str(i)+'\n' for i,x in enumerate(selected_intervals)))
+            records=[]
+            for i,region in enumerate(selected_intervals):
+                contig,span=region.split(':')
+                left,right=span.split('-')
+                records.append(f'{contig}\t{left}\t{right}\t+\twindow{i}\n')
+            qc_regions=reference.with_suffix('.dict').read_text()+''.join(records)
+            if interval_list.exists():
+                if interval_list.read_text()!=qc_regions:
+                    raise ValueError('Coverage intervals changed')
+            elif (root/'complete.private.json').exists():
+                raise ValueError('Coverage intervals missing')
+            else:
+                interval_list.write_text(qc_regions)
             wgsargs=['--INTERVALS',str(interval_list)]
-        run.stage('wgs_metrics',[gatk('CollectWgsMetrics','-R',reference,'-I',recal,'-O',wgs,*wgsargs)],[wgs],4)
+        wgs_cmd=gatk('CollectWgsMetrics','-R',reference,'-I',recal,'-O',wgs,*wgsargs,
+                     active_cpus=len(qc_budget['cpu_sets'][0]) if qc_budget else None)
+        if qc_budget is None:
+            run.stage('wgs_metrics',[wgs_cmd],[wgs],4)
         if qc_mode=='shared':
             q=files/'qc'
             qcoutputs=[Path(str(q)+x) for x in ('.alignment_summary_metrics','.insert_size_metrics','.insert_size_histogram.pdf','.read_length_histogram.pdf')]
-            run.stage('alignment_insert_metrics',[qc('CollectMultipleMetrics','-R',reference,'-I',recal,'-O',q,'--PROGRAM','null','--PROGRAM','CollectAlignmentSummaryMetrics','--PROGRAM','CollectInsertSizeMetrics')],qcoutputs,4)
+            metrics_cmd=qc('CollectMultipleMetrics','-R',reference,'-I',recal,'-O',q,
+                '--PROGRAM','null','--PROGRAM','CollectAlignmentSummaryMetrics',
+                '--PROGRAM','CollectInsertSizeMetrics',
+                active_cpus=len(qc_budget['cpu_sets'][1]) if qc_budget else None)
+            if qc_budget:
+                run.stage('parallel_qc',[wgs_cmd,metrics_cmd],[wgs,*qcoutputs],qc_budget)
+            else:
+                run.stage('alignment_insert_metrics',[metrics_cmd],qcoutputs,4)
         else:
             qcoutputs=[files/'alignment_metrics.txt',files/'insert_metrics.txt',files/'insert_metrics.pdf']
             run.stage('alignment_insert_metrics',[qc('CollectAlignmentSummaryMetrics','-R',reference,'-I',recal,'-O',qcoutputs[0]),qc('CollectInsertSizeMetrics','-I',recal,'-O',qcoutputs[1],'-H',qcoutputs[2])],qcoutputs,4)
@@ -961,10 +1019,41 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             for value in binaries.values():
                 if bound(value['path'])!=value:raise RuntimeError('Bound tool changed during the run')
         complete=root/'complete.private.json'
+        all_prefix=files/'autosomes'
+        full_plink=[all_prefix.with_suffix(ext) for ext in ('.bed','.bim','.fam')]
+        def convert_plink(scan):
+            command=[run.tool('plink2'),'--vcf',str(vcf),'--double-id',
+                     '--vcf-allow-no-nonvar','--vcf-half-call','error','--set-all-var-ids','@:#:$r:$a',
+                     '--new-id-max-allele-len',str(scan['maximum_allele_length']),'error',
+                     '--chr','1-22','--output-chr','26','--threads',str(threads),
+                     '--memory',str(min(4096,int(budget*512))),'--make-bed','--out',str(all_prefix)]
+            run.stage('plink',[command],full_plink,5)
         if complete.exists():
-            saved=json.loads(complete.read_text())
-            if any(bound(x['path'])!=x for x in saved['final_output_bindings']):raise RuntimeError('Final output changed')
             verify_runtime_bindings()
+            saved=json.loads(complete.read_text())
+            if (saved.get('status')!='complete_verified' or saved.get('sample_id')!=sample_id
+                    or saved.get('scope')!=config['calling_scope'] or saved.get('gvcf')!=str(gvcf)
+                    or saved.get('vcf')!=str(vcf)):
+                raise RuntimeError('Final output identity changed')
+            split=Path(saved['plink_directory']).resolve(strict=True)
+            if split.parent.parent!=root/'finalization' or split.name!='plink':
+                raise RuntimeError('Invalid committed PLINK directory')
+            counts=saved['scan']['chromosome_counts']
+            expected=sorted(split/('chr'+chrom+ext) for chrom in counts for ext in ('.bed','.bim','.fam'))
+            if (sorted(split.iterdir())!=expected or saved['scan']['variants']!=sum(counts.values())
+                    or saved['PLINK']['chromosome_counts']!=counts):
+                raise RuntimeError('Final PLINK set changed')
+            # Reverify the whole-autosome conversion as well as its per-CHR
+            # partitions. This stage comes after normalization on a fresh run.
+            if counts:
+                receipt=root/'stages/plink/complete.private.json'
+                if not receipt.is_file():
+                    raise RuntimeError('Missing PLINK conversion receipt')
+                convert_plink(saved['scan'])
+            if (saved.get('stages')!=json.loads(json.dumps(run.events,allow_nan=False))
+                    or bind_outputs([gvcf,vcf,*expected],threads)!=saved['final_output_bindings']
+                    or saved['PLINK']['files']!=saved['final_output_bindings'][2:]):
+                raise RuntimeError('Final output changed')
             return saved
         finalization=root/'finalization'
         finalization.mkdir(exist_ok=True)
@@ -974,8 +1063,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         conversion_started=time.monotonic()
         scan=vcf_oracle(vcf,sample_id,oracle)
         if scan['variants']:
-            all_prefix=files/'autosomes'
-            run.stage('plink',[[run.tool('plink2'),'--vcf',str(vcf),'--double-id','--vcf-allow-no-nonvar','--vcf-half-call','error','--set-all-var-ids','@:#:$r:$a','--new-id-max-allele-len',str(scan['maximum_allele_length']),'error','--chr','1-22','--output-chr','26','--threads',str(threads),'--memory',str(min(4096,int(budget*512))),'--make-bed','--out',str(all_prefix)]],[Path(str(all_prefix)+ext) for ext in ('.bed','.bim','.fam')],5)
+            convert_plink(scan)
             verification=verify_and_split_plink(all_prefix,oracle,attempt/'plink',sample_id,scan['chromosome_counts'])
         else:
             (attempt/'plink').mkdir()
@@ -989,7 +1077,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         result=dict(status='complete_verified',completed_utc=_utc(),scope=config['calling_scope'],
             sample_id=sample_id,gvcf=str(gvcf),vcf=str(vcf),plink_directory=str(attempt/'plink'),
             scan=scan,PLINK=verification,stages=run.events,
-            final_output_bindings=[bound(gvcf),bound(vcf),*verification['files']],
+            final_output_bindings=[*bind_outputs([gvcf,vcf],threads),*verification['files']],
             total_wall_seconds=time.monotonic()-started,final_PLINK_readback_seconds=time.monotonic()-conversion_started,
             actual_GPU_work=gpu_work,GPU_evidence=gpu_summary,pairhmm_backend=pairhmm_backend,
             bqsr_mode=selected_bqsr_mode,bqsr_workers=training_workers,

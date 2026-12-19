@@ -2,7 +2,7 @@
 
 Fudan WGS Toolkit is distributed under GPL-3.0-only. Its Python implementations
 of weighted rare-variant score tests, annotation masks, Cauchy combinations,
-saddlepoint tails, and mixed-model arithmetic follow scientific algorithms by
+and saddlepoint tails follow scientific algorithms by
 Xihao Li, Zilin Li, Yuxin Yuan, and their collaborators.
 
 Original algorithm sources and GPL attribution:

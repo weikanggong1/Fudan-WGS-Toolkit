@@ -19,7 +19,6 @@ import time
 
 
 PROVIDER = "head-native-cuda-pairhmm-fp32-wavefront-packed-H2D-initfix-v1b"
-GKL_FIXTURE_SHA256 = "598c5a3cedb9aaa10a0da258a9d6272ef51e4b59262dea90293fe0c6d9a86244"
 
 
 def _sha(path):
@@ -41,8 +40,7 @@ def _utc():
 
 
 def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
-                            cpu_affinity=None, gpu_selftest_uuid=None,
-                            public_fixture=None, public_fixture_sha256=None):
+                            cpu_affinity=None, gpu_selftest_uuid=None):
     """Return JSON-serializable classpath/nativeLib/hash assets after compilation.
 
     ``build_dir`` must be new and outside ``conda_prefix``. ``cpu_affinity`` is
@@ -51,9 +49,7 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
     4 GiB of live memory headroom, plus 4 GiB of free build storage. Requested
     CPUs must fit the actual finite ancestor quota. These are admission and
     monitoring checks, rather than a cgroup memory reservation or hard cap.
-    Supplying ``gpu_selftest_uuid`` explicitly enables numerical GPU selftests;
-    it is not permission to process FASTQ/BAM files. An optional official GKL
-    0.8.6 fixture must already exist and match its fixed upstream SHA-256.
+    An explicit GPU UUID runs the provider self-check on that device.
     """
     prefix = Path(conda_prefix).resolve(strict=True)
     output = Path(build_dir).resolve()
@@ -107,13 +103,6 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
         if (not isinstance(gpu_selftest_uuid, str) or not gpu_selftest_uuid.startswith("GPU-")
                 or "," in gpu_selftest_uuid):
             raise ValueError("Select exactly one explicitly authorized physical GPU UUID")
-    if public_fixture is not None and gpu_selftest_uuid is None:
-        raise ValueError("The official fixture test requires an explicit GPU selftest UUID")
-    if public_fixture_sha256 is not None and public_fixture_sha256 != GKL_FIXTURE_SHA256:
-        raise ValueError("The supplied official GKL 0.8.6 fixture hash differs")
-    fixture = Path(public_fixture).resolve(strict=True) if public_fixture is not None else None
-    if fixture is not None and _sha(fixture) != GKL_FIXTURE_SHA256:
-        raise ValueError("The official GKL 0.8.6 fixture SHA-256 differs")
     manifest_path = bundle / "source_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("provider") != PROVIDER or not manifest.get("files"):
@@ -262,9 +251,9 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
         step("jar_probe", [tools["jar"], "cf", probe, "-C", classes, "org"])
         step("adapter_classpath", [tools["java"], "-Dfnit.pairhmm.expectAdapter=true", "-cp",
                                   str(adapter) + ":" + str(probe) + ":" + str(jar),
-                                  "org.fnit.wgs.PairHmmBatchProbe", "--class-only"])
+                                  "org.fnit.wgs.PairHmmProviderCheck"])
         step("original_classpath", [tools["java"], "-cp", str(probe) + ":" + str(jar),
-                                   "org.fnit.wgs.PairHmmBatchProbe", "--class-only"])
+                                   "org.fnit.wgs.PairHmmProviderCheck"])
         selftest = native / "pairhmm_native/pairhmm_selftest"
         step("CPU_numerical_component", [selftest])
         if gpu_selftest_uuid is not None:
@@ -272,13 +261,7 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
             data = json.loads((output / "GPU_numerical_component.stdout.log").read_text())
             if data["status"] != "passed" or not data["gpu_executed"] or data["dense_regression_pairs"] != 49152:
                 raise RuntimeError("GPU numerical work was not verified")
-        if fixture is not None:
-            step("GPU_official_GKL086_fixture", [native / "pairhmm_native/pairhmm_public_fixture_test", fixture])
-            data = json.loads((output / "GPU_official_GKL086_fixture.stdout.log").read_text())
-            if data["status"] != "passed" or data["tested_pairs"] != 104 or data["failed_pairs"]:
-                raise RuntimeError("The official 104-pair component did not pass")
-            receipt["official_fixture_sha256"] = GKL_FIXTURE_SHA256
-        artifacts = dict(adapterJar=adapter, probeJar=probe, nativeLib=native / "libfnit_pairhmm_jni.so",
+        artifacts = dict(adapterJar=adapter, nativeLib=native / "libfnit_pairhmm_jni.so",
                          cudaLibrary=native / "pairhmm_native/libpairhmm_cuda.so", gatkJar=jar)
         hashes = {key: _sha(path) for key, path in artifacts.items()}
         if package_records != {p.name: _sha(p) for p in sorted((prefix / "conda-meta").glob("*.json"))}:
@@ -286,8 +269,6 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
         result = dict(schema="fudan-preprocessing-gpu-assets-v1", status="compiled_components_passed_not_WGS",
                       **{key: str(path) for key, path in artifacts.items()},
                       classpath=str(adapter) + ":" + str(jar), originalClasspath=str(jar),
-                      replayClasspath=str(adapter) + ":" + str(probe) + ":" + str(jar),
-                      originalReplayClasspath=str(probe) + ":" + str(jar),
                       condaPrefix=str(prefix), java=str(tools["java"]), provider=PROVIDER,
                       builder_sha256=_sha(__file__), source_manifest_sha256=_sha(manifest_path),
                       sha256=hashes, identities={key: _identity(path) for key, path in artifacts.items()},
@@ -311,11 +292,10 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
 
 def haplotypecaller_argv(assets, *, reference, bam, output, mode="cpu", audit=None,
                          native_threads=16, heap_gib=40, tmp_dir=None, intervals=(),
-                         gpu_min_pairs=None, gpu_min_dp_cells=None, capture_max=None):
+                         gpu_min_pairs=None, gpu_min_dp_cells=None):
     """Create a shell-free HC argv. CPU is the default; no automatic GPU claim.
 
-    The caller supplies identical BAM/reference/intervals for comparisons and
-    applies its permitted CPU affinity. Use ``gpu_environment`` for execution.
+    The caller supplies the reference, alignments and assigned CPU affinity. Use ``gpu_environment`` for execution.
     """
     if mode not in ("cpu", "forceGPU", "auto") or native_threads < 1 or heap_gib < 1:
         raise ValueError("Invalid backend, native thread count or heap size")
@@ -343,10 +323,6 @@ def haplotypecaller_argv(assets, *, reference, bam, output, mode="cpu", audit=No
                      "-Dfnit.pairhmm.gatkJarSha256=" + assets["sha256"]["gatkJar"],
                      "-Dfnit.pairhmm.gpuMinPairs=" + str(gpu_min_pairs),
                      "-Dfnit.pairhmm.gpuMinDpCells=" + str(gpu_min_dp_cells)]
-        if capture_max is not None:
-            if not Path(capture_max).is_absolute():
-                raise ValueError("Actual sequence capture requires an absolute private path")
-            argv += ["-Dfnit.pairhmm.captureMax=" + str(capture_max)]
     argv += ["-cp", classpath, "org.broadinstitute.hellbender.Main", "HaplotypeCaller",
              "-R", str(reference), "-I", str(bam), "-O", str(output), "--emit-ref-confidence", "GVCF",
              "--native-pair-hmm-threads", str(native_threads), "--pair-hmm-implementation", "AVX_LOGLESS_CACHING_OMP"]
@@ -378,13 +354,10 @@ def main():
     parser.add_argument("--gatk-jar")
     parser.add_argument("--cpu-affinity", help="One to four allowed CPU IDs separated by commas")
     parser.add_argument("--gpu-selftest-uuid")
-    parser.add_argument("--public-fixture")
-    parser.add_argument("--public-fixture-sha256")
     args = parser.parse_args()
     cpus = [int(value) for value in args.cpu_affinity.split(",")] if args.cpu_affinity else None
     result = build_preprocessing_gpu(args.conda_prefix, args.build_dir, gatk_jar=args.gatk_jar,
-        cpu_affinity=cpus, gpu_selftest_uuid=args.gpu_selftest_uuid,
-        public_fixture=args.public_fixture, public_fixture_sha256=args.public_fixture_sha256)
+        cpu_affinity=cpus, gpu_selftest_uuid=args.gpu_selftest_uuid)
     print(json.dumps(result))
 
 

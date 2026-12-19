@@ -53,22 +53,14 @@ __device__ __forceinline__ Sum sweep(Column c, double t, Sum *buf) {
         const double den = flip ? mu*e+w : w*e+mu;
         // Switching exponent signs must preserve the linear term of
         // log(w + mu*exp(z)) - mu*z and the numerator of its second
-        // derivative. Retain the observed 0.9.9 overflow branch by opt-in.
+        // derivative.
         if (what == K2) {
-#ifdef STAAR_LEGACY_OVERFLOW
-            v.a += flip ? log(w*exp(-z)+mu) : log(w+mu*exp(z))-mu*z;
-#else
             v.a += flip ? w*z+log(w*exp(-z)+mu) : log(w+mu*exp(z))-mu*z;
-#endif
         } else {
             const double p = (flip ? mu*e : mu)/den;
             v.a += g*(p-mu);
         }
-#ifdef STAAR_LEGACY_OVERFLOW
-        if (what != FIRST) v.b += (mu*w*(g*g)*(flip ? 1. : e))/(den*den);
-#else
         if (what != FIRST) v.b += (mu*w*(g*g)*e)/(den*den);
-#endif
     }
     return total(v,buf);
 }
@@ -102,14 +94,12 @@ __device__ double first(Column c, double t, Sum *buf) {
 __device__ double bisection(Column c, Sum *buf) {
     double a=-100., b=100., lo=a, hi=b;
     double fa=first(c,a,buf), fb=first(c,b,buf);
-#ifdef STAAR_MONOTONE
     // For Bernoulli cumulants K' is nondecreasing. If both endpoints
     // miss zero on the same side, shrinking this interval cannot help.
     // Preserve the direct calculation near the sign boundary; a 0 return
     // explicitly requests the adaptive, residual-checked tail evaluator.
     if(isfinite(fa) && isfinite(fb) && ((fa>tol && fb>tol) || (fa< -tol && fb< -tol)))
         return 0.;
-#endif
     for (int k=0; k<limit && fabs(hi-lo)>tol && (fa>=0.)==(fb>=0.); ++k) {
         const double step = (b-a)/((1.+sqrt(5.))/2.);
         hi=a+step; lo=b-step;
