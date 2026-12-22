@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fudan-wgs-toolkit"
-version = "0.17.0.dev11"
+version = "0.17.0.dev12"
 description = "Fudan WGS Toolkit: PLINK preparation and multi-phenotype GPU association analysis"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
@@ -26,7 +26,7 @@ include = ["fudan_wgs_toolkit*"]
 [tool.setuptools.package-data]
 "fudan_wgs_toolkit._preprocessing_qc_cuda" = ["*.cu", "*.cuh"]
 "fudan_wgs_toolkit._preprocessing_genotype_cuda" = ["*.cu", "*.java"]
-"fudan_wgs_toolkit" = ["_preprocessing_fastq_cuda.cu", "_preprocessing_bqsr_cuda.cu", "_preprocessing_parallel_sort.cpp", "_preprocessing_hc_merge.c"]
+"fudan_wgs_toolkit" = ["_preprocessing_fastq_cuda.cu", "_preprocessing_bqsr_cuda.cu", "_preprocessing_parallel_sort.cpp", "_preprocessing_hc_merge.c", "_preprocessing_hc_index.c"]
 "fudan_wgs_toolkit._preprocessing_cuda_align" = ["*.cu","*.cpp","*.hpp","*.md"]
 "fudan_wgs_toolkit._preprocessing_hc_cuda" = ["*.java","*.h","*.cu","*.md","*/*.java","*/*.cu"]
 "fudan_wgs_toolkit._preprocessing_cuda_train" = ["*.java","*.cu"]

@@ -31,7 +31,82 @@ typedef struct {
     mem_alnreg_v *out;
 } fw_read_t;
 static __thread fw_read_t fw_queue[512];
+
+// Regions are appended until mem_sort_dedup_patch. A clear bit proves that
+// no earlier alignment can contain this seed's first reference base. Hash
+// collisions just run the original ordered containment scan.
+typedef struct {
+    size_t indexed;
+    uint64_t bits[64];
+} fw_coverage_t;
+static inline int fw_possible_hit(fw_coverage_t *index,const mem_alnreg_v *v,
+                                  const mem_seed_t *s) {
+    if (v->n < 24 || s->len <= 0 || s->rbeg < 0) return 1;
+    if (!index->indexed) memset(index->bits,0,sizeof(index->bits));
+    while (index->indexed < v->n) {
+        const mem_alnreg_t *p = v->a + index->indexed++;
+        if (p->rb < 0 || p->re <= p->rb || p->re - p->rb > 65536) {
+            memset(index->bits,0xff,sizeof(index->bits));
+            return 1;
+        }
+        const uint64_t last = (uint64_t)(p->re-1) >> 8;
+        for (uint64_t b=(uint64_t)p->rb >> 8; b<=last; ++b)
+            index->bits[(b >> 6) & 63] |= UINT64_C(1) << (b & 63);
+    }
+    const uint64_t b = (uint64_t)s->rbeg >> 8;
+    return (index->bits[(b >> 6) & 63] >> (b & 63)) & 1;
+}
 """
+
+
+def _filter_chains(src):
+    """Keep every accepted chain, shorten only the list of future comparisons.
+
+    BWA sorts chains by decreasing weight. With identical query span and ALT
+    class, an earlier chain triggers every drop a later one could trigger,
+    before the scan reaches that later chain. Retire the latter only once
+    its own first shadowed hit has been recorded for mapping quality.
+    """
+    start = src.index('for (i = 1; i < n_chn; ++i) {', src.index('int mem_chain_flt('))
+    stop = src.index('for (i = 0; i < chains.n; ++i)', start)
+    loop = src[start:stop]
+    fast = loop
+    for anchor, replacement in (
+        ('for (k = 0; k < chains.n; ++k) {', '''
+        int prev = -1;
+        for (k = 0; k >= 0; k = active[k].next) {'''),
+        ('int j = chains.a[k];', '''
+            int j = k;
+            if (active[j].duplicate && a[j].first >= 0) {
+                active[prev].next = active[j].next;
+                if (tail == j) tail = prev;
+                continue;
+            }
+            prev = j;'''),
+        ('if (k == chains.n) {', '''
+        if (k < 0) {
+            unsigned h = (31u*chn_beg(a[i]) + chn_end(a[i]) + 67u*a[i].is_alt) & 127;
+            int r = seen[h] - 1;
+            active[i].duplicate = r >= 0 && a[r].is_alt == a[i].is_alt &&
+                a[r].w >= a[i].w && chn_beg(a[r]) == chn_beg(a[i]) &&
+                chn_end(a[r]) == chn_end(a[i]);
+            if (!active[i].duplicate) seen[h] = i+1;
+            active[tail].next = i;
+            active[i].next = -1;
+            tail = i;'''),
+    ):
+        if fast.count(anchor) != 1:
+            raise RuntimeError('Unexpected BWA chain filter layout')
+        fast = fast.replace(anchor, replacement)
+    # Keep the ordinary path for short lists and bound stack use. The first
+    # chain is always active. A hash collision just keeps more comparisons.
+    return src[:start] + '''
+    if (n_chn >= 16 && n_chn <= 4096 && opt->drop_ratio >= 0) {
+        struct { int next, duplicate; } active[n_chn];
+        int seen[128] = {0}, tail = 0;
+        active[0].next = -1;
+        active[0].duplicate = 0;
+    ''' + fast + '\n} else {\n' + loop + '\n}\n' + src[stop:]
 
 _HOLD = r"""
 void fw_drain_plans(void) {
@@ -77,7 +152,7 @@ static int fw_defer(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t *pac,
 """
 
 def patch(data):
-    src=data.decode()
+    src=_filter_chains(data.decode())
     def change(a,b):
         nonlocal src
         if src.count(a)!=1:
@@ -100,6 +175,23 @@ static uint8_t *fw_fetch(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t 
     } else rseq=fw_fetch(opt,bns,pac,l_query,c,rmax);
     """)
     change('void mem_chain2aln(',helper+'void mem_chain2aln(')
+    change('const mem_chain_t *c, mem_alnreg_v *av)',
+           'const mem_chain_t *c, mem_alnreg_v *av, fw_coverage_t *coverage)')
+    scan = 'for (i = 0; i < av->n; ++i) { // test whether extension'
+    change(scan, 'if (!fw_possible_hit(coverage,av,s)) i = av->n;\n        else ' + scan)
+    # Avoid heap churn on short reads. The same bytes still pass through
+    # fudan_extend's complete input check before a CUDA result is adopted.
+    change('srt = malloc(c->n * 8);', '''
+    uint64_t local_srt[16];
+    srt = c->n <= 16 ? local_srt : malloc(c->n * 8);''')
+    change('free(srt); free(rseq);', 'if (srt != local_srt) free(srt);\n    free(rseq);')
+    change('qs = malloc(s->qbeg);', '''
+            uint8_t local_q[256], local_r[512];
+            qs = s->qbeg <= sizeof(local_q) ? local_q : malloc(s->qbeg);''')
+    change('rs = malloc(tmp);', 'rs = tmp <= sizeof(local_r) ? local_r : malloc(tmp);')
+    change('free(qs); free(rs);', '''
+            if (qs != local_q) free(qs);
+            if (rs != local_r) free(rs);''')
     for arg,side in [('s->qbeg,','left'),('l_query - qe,','right')]:
         call='a->score = ksw_extend2('+arg
         change(call,'if (fw_current) fw_slot(k==c->n-1 && i==0 ? fw_current->'+side+' : -1);\n\t\t\t\t'+call)
@@ -114,7 +206,9 @@ static mem_alnreg_v fw_complete(const mem_opt_t *opt,const bntseq_t *bns,const u
                 int l_seq, char *seq, mem_chain_v chn, fw_window_t *windows) {
     int i;
     mem_alnreg_v regs;
-"""+tail.replace(invoke,'fw_current=windows?windows+i:0;\n\t\t'+invoke+'\n\t\tfw_current=0;')+'\n}\n'
+    fw_coverage_t coverage;
+    coverage.indexed = 0;
+"""+tail.replace(invoke,'fw_current=windows?windows+i:0;\n\t\t'+invoke[:-2]+', &coverage);\n\t\tfw_current=0;')+'\n}\n'
     src=src[:core]+finish+_HOLD+src[core:at]+"""
     if (fw_defer(opt,bns,pac,l_seq,seq,chn)) {kv_init(regs);return regs;}
     return fw_complete(opt,bns,pac,l_seq,seq,chn,0);"""+src[end:]

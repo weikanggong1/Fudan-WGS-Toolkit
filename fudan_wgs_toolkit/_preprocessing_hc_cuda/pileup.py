@@ -34,13 +34,20 @@ def patch(sources):
         }
     }
 """)
+    m=_one(m,'            readCount++;', """
+            // Interior bases cannot border a deletion, insertion or soft clip.
+            // Keep GATK's checks and clip statistics on both CIGAR boundaries.
+            if (fudanDiploid && likelihoodCount==3 && qual>0 && qual<=93 &&
+                    p.getClass()==PileupElement.class && !p.atStartOfCurrentCigar() &&
+                    !p.atEndOfCurrentCigar() && !p.isDeletion()) {
+                fudanAdd(result,qual,p.getBase()!=refBase);
+                continue;
+            }
+""")
     a=m.index('        final double referenceLikelihood;',m.index('private void applyPileupElementRefVsNonRefLikelihoodAndCount('))
     b=m.index('        if (isAlt && hqSoftClips',a)
     sources[MODEL]=m[:a]+"""        if (fudanDiploid && likelihoodCount==3 && qual>0 && qual<=93) {
-            final int off=6*qual+(isAlt?3:0);
-            final double[] v=FudanTerms.values, gl=result.genotypeLikelihoods;
-            if (isAlt) ++result.nonRefDepth; else ++result.refDepth;
-            gl[0]+=v[off]; gl[1]+=v[off+1]; gl[2]+=v[off+2];
+            fudanAdd(result,qual,isAlt);
         } else {
 """ + m[a:b]+"""        }
 """ +m[b:]
@@ -104,7 +111,7 @@ def patch(sources):
 
 # GATK 4.2 uses a sorted, single-sample, NO_DOWNSAMPLING LIBS stream
 # for reference confidence. Accumulate across each read in that order.
-# Only realigned diploid blocks without calls or priors are eligible.
+# Only realigned diploid blocks without priors are eligible.
 _READ_MAJOR = """
     private static void fudanAdd(final RefVsAnyResult s, final int q, final boolean alt) {
         final int o=6*q+(alt?3:0);
@@ -126,6 +133,7 @@ _READ_MAJOR = """
         for (int pos=lo;pos<=hi;pos++) {
             if (clip && ReadUtils.isBaseInsideAdaptor(r,pos)) continue;
             final int i=pos-first, j=pos-start;
+            if (counts[i]<0) continue;
             final byte qual=q[j];
             if (qual>BASE_QUAL_THRESHOLD) {
                 if (qual<=93) fudanAdd(sums[i],qual,b[j]!=ref[base+i]);
@@ -154,6 +162,7 @@ _READ_MAJOR = """
             if (pos>last) break;
             if (pos<first || op==CigarOperator.N || ReadUtils.isBaseInsideAdaptor(r,pos)) continue;
             final int i=pos-first;
+            if (counts[i]<0) continue;
             final PileupElement p=state.makePileupElement();
             final byte qual=p.isDeletion()?REF_MODEL_DELETION_QUAL:p.getQual();
             if (p.isDeletion() || qual>BASE_QUAL_THRESHOLD)
@@ -205,16 +214,32 @@ def _read_major(m):
     m=_one(m,'        final SimpleInterval refSpan = activeRegion.getSpan();', """
         if (fudanDiploid && ploidy==2 && samples.numberOfSamples()==1 &&
                 getClass()==ReferenceConfidenceModel.class && USE_CACHED_READ_INDEL_INFORMATIVENESS_VALUES &&
-                variantCalls.isEmpty() && !applyPriors && VCpriors.isEmpty() && refSpan.size()<=65536) {
+                !applyPriors && VCpriors.isEmpty() && refSpan.size()<=65536) {
             final byte[] sequence=refHaplotype.getBases();
             final int skip=refSpan.getStart()-activeRegion.getPaddedSpan().getStart();
             final List<GATKRead> evidence=readLikelihoods.sampleEvidence(0);
             final String sample=readLikelihoods.getSample(0);
             final int[] counts=new int[refSpan.size()];
+            // Skip exactly the starts emitted by GATK, including when calls
+            // overlap. Never seed the read's indel cache at a skipped locus.
+            final VariantContext[] calls=variantCalls.isEmpty()?null:new VariantContext[counts.length];
+            if (calls!=null) for(int i=0;i<counts.length;i++) {
+                final int pos=refSpan.getStart()+i;
+                final SimpleInterval locus=new SimpleInterval(refSpan.getContig(),pos,pos);
+                final VariantContext vc=GATKVariantContextUtils.getOverlappingVariantContext(locus,variantCalls);
+                if (vc!=null && vc.getStart()==pos) {
+                    calls[i]=vc;
+                    counts[i]=-1;
+                }
+            }
             final RefVsAnyResult[] sites=fudanReference(evidence,activeRegion.getHeader(),refSpan,sample,sequence,skip,counts);
             if (sites!=null) {
                 final List<VariantContext> out=new ArrayList<>(sites.length);
                 for(int i=0;i<sites.length;i++) {
+                    if (calls!=null && calls[i]!=null) {
+                        out.add(calls[i]);
+                        continue;
+                    }
                     final int pos=refSpan.getStart()+i;
                     final SimpleInterval locus=new SimpleInterval(refSpan.getContig(),pos,pos);
                     out.add(fudanMake(ploidy,sequence,sample,skip+i,locus,false,VCpriors,sites[i],counts[i]));

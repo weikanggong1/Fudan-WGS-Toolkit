@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+from collections import deque
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from fudan_wgs_toolkit import _preprocessing_hc_merge as native
@@ -52,7 +54,102 @@ def _index(path, library, threads):
     check(status==0 and tbi.is_file() and tbi.stat().st_size>0, 'HTSlib failed to build a TBI')
     return status
 
+
+def _build_scanner(library, work):
+    """Bind to the same HTSlib installation used for ordinary TBI queries."""
+    prefix = library.parent.parent
+    cc = next((p for p in (prefix/'bin/x86_64-conda-linux-gnu-gcc',
+                           prefix/'bin/gcc',Path('/usr/bin/cc')) if p.is_file()), None)
+    if not cc or not (prefix/'include/htslib/tbx.h').is_file():
+        return None
+    src = Path(__file__).with_suffix('.c')
+    dest = work/'index.so'
+    subprocess.run([cc, '-O3','-std=c99','-shared','-fPIC','-I'+str(prefix/'include'),
+                    src, library, '-Wl,-rpath,'+str(library.parent), '-o',dest],check=True,
+                   env=dict(os.environ,TMPDIR=str(work)))
+    dll = ct.CDLL(str(dest))
+    ptr, text = ct.c_void_p, ct.c_char_p
+    dll.hc_tbi_open.argtypes = ()
+    dll.hc_tbi_open.restype = ptr
+    dll.hc_tbi_feed.argtypes = (ptr,text,ct.c_size_t,ct.c_uint64,ct.POINTER(ct.c_uint32),ct.c_int)
+    dll.hc_tbi_feed.restype = ct.c_int
+    dll.hc_tbi_save.argtypes = (ptr,text,text)
+    dll.hc_tbi_save.restype = ct.c_int
+    dll.hc_tbi_close.argtypes = (ptr,)
+    dll.hc_tbi_close.restype = None
+    return dll
+
+
+def _decoded_chunks(path, workers):
+    """Yield bytes and exact BGZF geometry in order, including split lines."""
+    queue = deque()
+    pos = 0
+    with path.open('rb',buffering=1<<20) as f, cf.ThreadPoolExecutor(workers) as pool:
+        for group in native._bgzf_batches(f):
+            sizes = [(len(block),int.from_bytes(block[-4:],'little')) for block in group]
+            pairs = (ct.c_uint32*(2*len(group)))(*(v for pair in sizes for v in pair))
+            queue.append((pool.submit(native._inflate,group),pos,pairs,len(group)))
+            pos += sum(a for a,_ in sizes)
+            if len(queue) >= 2*workers:
+                task,base,table,count = queue.popleft()
+                yield task.result(),base,table,count
+        while queue:
+            task,base,table,count = queue.popleft()
+            yield task.result(),base,table,count
+
+
+def _checked_scan(path, library, cpus):
+    """Use the independent CRC/ISIZE pass for indexing and the full digest.
+
+    Fallback creates a fresh index. The subsequent tabix query of every contig
+    remains independent of both the builder and the merge.
+    """
+    tbi = Path(str(path)+'.tbi')
+    check(not tbi.exists() and not tbi.is_symlink(), 'An index already exists')
+    with tempfile.TemporaryDirectory(dir=path.parent,prefix='hc-index-') as tmp, contextlib.ExitStack() as release:
+        work = Path(tmp)
+        try:
+            from _ctypes import dlclose
+            dll = _build_scanner(library,work)
+        except (ImportError, OSError, subprocess.CalledProcessError):
+            return None
+        if not dll:
+            return None
+        # Network filesystems may retain a hidden file for mapped libraries.
+        # Unmap this private instance before removing its build directory.
+        release.callback(dlclose, dll._handle)
+        session = dll.hc_tbi_open()
+        check(session, 'HC TBI allocation failed')
+        try:
+            digest = hashlib.sha256()
+            size = 0
+            stream = _decoded_chunks(path,min(12,cpus-2))
+            with contextlib.closing(stream), cf.ThreadPoolExecutor(1) as pool:
+                previous = None
+                for data,offset,table,count in stream:
+                    if previous is not None:
+                        previous.result()
+                    previous = pool.submit(digest.update,data)
+                    size += len(data)
+                    if not dll.hc_tbi_feed(session,data,len(data),offset,table,count):
+                        return None
+                if previous is not None:
+                    previous.result()
+            target = work/'index.tbi'
+            if not dll.hc_tbi_save(session,os.fsencode(path),os.fsencode(target)):
+                return None
+            check(target.stat().st_size>0, 'Empty TBI')
+            os.link(target,tbi)
+            return dict(decoded=dict(bytes=size,sha256=digest.hexdigest()),index_exit=0)
+        finally:
+            dll.hc_tbi_close(session)
+
+
 def build_checked(path, library, cpus):
+    if cpus >= 7 and sys.byteorder == 'little':
+        result = _checked_scan(Path(path), Path(library), cpus)
+        if result is not None:
+            return result
     if cpus < 7:
         status = _index(path, library, max(0, cpus-2))
         decoded = _decode(path, max(1, cpus-1))

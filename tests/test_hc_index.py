@@ -1,10 +1,13 @@
 """Fail closed on changed HC indices, BED ranges, query order and partial output."""
 from copy import deepcopy
+import gzip
 from hashlib import sha256
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import zlib
+from unittest.mock import patch
 
 from fudan_wgs_toolkit import _preprocessing_hc_index as idx
 from fudan_wgs_toolkit import _preprocessing_hc_parallel as hc
@@ -102,6 +105,55 @@ class Index(unittest.TestCase):
         self.assertEqual(self.ranges(), [None, None, None])
         idx._check_index(self.index, self.expected)
         idx._check_readback(self.queries, self.expected)
+
+    @unittest.skipUnless(shutil.which('tabix'), 'tabix not installed')
+    def test_shared_decode_index_matches_htslib_across_batches(self):
+        prefix = Path(shutil.which('tabix')).resolve().parent.parent
+        library = prefix / 'lib/libhts.so'
+        if not library.is_file() or not (prefix/'include/htslib/tbx.h').is_file():
+            self.skipTest('tabix and HTSlib development files must share a prefix')
+        # A header crossing a block, records crossing a 32-block batch and
+        # indels ending in a different linear bin from their start.
+        raw = self.header.replace(b'#CHROM', b'##test=' + b'Z'*65000 + b'\n#CHROM')
+        raw += b''.join((
+            f'{name}\t{i}\t.\tA\t<NON_REF>\t.\t.\tEND={i+11}\tGT:DP\t0/0:12\n'
+            f'{name}\t{i+12}\t.\tAC\tA\t.\t.\t.\tGT\t0/1\n'
+        ).encode() for name in ('A', 'BB', 'CCC') for i in range(1, 200000, 20))
+        self.assertGreater(len(raw), 32*64000)
+        path, control = self.root/'fast.gz', self.root/'stock.gz'
+        bgzf = b''.join(stream._encode(raw)) + stream.EOF_BLOCK
+        path.write_bytes(bgzf)
+        control.write_bytes(bgzf)
+        idx._index(control, library, 2)
+        with patch.object(idx, '_index', side_effect=AssertionError('unexpected fallback')):
+            result = idx.build_checked(path, library, 8)
+        self.assertEqual(result['decoded'], dict(bytes=len(raw), sha256=digest(raw)))
+        with gzip.open(str(path)+'.tbi') as fast, gzip.open(str(control)+'.tbi') as stock:
+            self.assertEqual(fast.read(), stock.read())
+        bad = self.root/'bad.gz'
+        corrupt = bytearray(bgzf)
+        corrupt[-len(stream.EOF_BLOCK)-8] ^= 1
+        for content, error in ((bgzf[:-1], EOFError), (corrupt, zlib.error)):
+            bad.write_bytes(content)
+            with self.assertRaises(error):
+                idx.build_checked(bad, library, 8)
+            self.assertFalse(Path(str(bad)+'.tbi').exists())
+
+    @unittest.skipUnless(shutil.which('tabix'), 'tabix not installed')
+    def test_ordinary_htslib_fallback_for_other_vcf_layout(self):
+        library = Path(shutil.which('tabix')).resolve().parent.parent / 'lib/libhts.so'
+        if not library.is_file():
+            self.skipTest('tabix and libhts.so must share a prefix')
+        # An eight-column VCF has no sample, so the HC parser must decline it.
+        raw = (b'##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+               b'A\t1\t.\tC\tT\t.\t.\t.\n')
+        path = self.root/'sites.vcf.gz'
+        path.write_bytes(b''.join(stream._encode(raw)) + stream.EOF_BLOCK)
+        with patch.object(idx, '_index', wraps=idx._index) as stock:
+            result = idx.build_checked(path, library, 8)
+        stock.assert_called_once()
+        self.assertEqual(result['decoded'], dict(bytes=len(raw), sha256=digest(raw)))
+        self.assertTrue(Path(str(path)+'.tbi').is_file())
 
     @unittest.skipUnless(shutil.which('tabix'), 'tabix not installed')
     def test_htslib_and_tabix_real_round_trip(self):
