@@ -21,9 +21,9 @@ flowchart TD
     MERGE --> APPLY["原 ApplyBQSR 或 CUDA 质量校正<br/>重校正 BAM 与 BAI"]
     REPLAY --> APPLY
     APPLY --> HC["HaplotypeCaller<br/>活跃区域、组装、单倍型、SW、PairHMM 和基因型似然可选 CUDA"]
-    APPLY --> QC["覆盖度单独扫描<br/>比对与插入片段指标共享扫描"]
+    APPLY --> QC["覆盖度、比对和插入片段统计<br/>CUDA 模式共享一次 BAM 扫描"]
     HC --> GVCF["单样本 GVCF"]
-    GVCF --> GT["GenotypeGVCFs"]
+    GVCF --> GT["GenotypeGVCFs<br/>可选 CUDA 参考区块筛选与双等位变异分型"]
     GT --> NORM["bcftools norm<br/>参考校正与多等位拆分"]
     NORM --> VCF["保留完整规范化 VCF"]
     VCF --> BED["CUDA 或 CPU 独立校验 VCF<br/>原 PLINK2 转换并回读全部 GT"]
@@ -36,7 +36,7 @@ flowchart TD
 
 - CUDA 清洗在读取时检查每个 gzip 成员的 CRC、解压长度、读段名称和双端配对。若两个输入的 IG 压缩块都按读段对齐，可并行解压、计算和压缩，按原顺序写出。若最后一个 IG 成员为空，解码确认 CRC 和长度、完整消费该成员并到达文件末尾，再将其计入 `ig_empty_eof_members`。任何一端的空尾都不占用读段编号。普通 gzip 使用流式解码。原版 fastp 路径保留独立的 gzip 校验和默认单清洗线程。
 - CUDA PairHMM 在读段维度并行计算 FP32 递推，复用相邻两轮的中间量。每批最多处理 2,048 个读段与单倍型的组合。PairHMM 按状态逐个递推，不使用 TF32 矩阵乘法。保留低概率时的双精度复核。读段过滤与基因型编码使用整数，避免低精度改变离散判断。
-- CUDA PairHMM 配合共享 QC、至少 6 个 CPU 和 25 GiB 主存时，分开分配 CPU 给分型、覆盖度和比对指标，三个任务并行。
+- 默认后处理在 CUDA PairHMM、共享 QC、至少 6 个 CPU 和 25 GiB 主存的配置下并行运行覆盖度、比对指标和分型。`post_backend="cuda"` 将前两项合并成一次扫描，与分型共享一张 GPU。使用范围和实测见第 5.9 节。
 - 比对结果通过管道交给排序。并行 BQSR 默认只解码一遍输入 CRAM，按顺序暂存记录供 ApplyBQSR 使用。选用 BAM 直读时，训练和应用分别读取已标记重复的 BAM，省掉 CRAM 和未压缩的中间 BAM。HaplotypeCaller 按完整 contig 调度，具体条件见第 5.3 节。
 - 默认 `qc_mode="shared"` 合并比对摘要和插入片段统计的读入。达到 4 个 CPU 和 13 GiB 样本预算时，覆盖度与这两项指标使用不同 CPU 集合并行计算。两组各预留 4 GiB 堆和 2 GiB 非堆，控制器预留 1 GiB。预算不足时串行计算。选择 `"separate"` 时分别运行指标工具。
 - 提交阶段结果时，若至少有两个文件各达到 1 MiB，可用两个线程计算文件绑定。所有线程结束后再启动下一阶段。
@@ -108,7 +108,7 @@ single_subj_preprocessing(
     hc_cuda_dir=None, hc_cuda_mask=15, hc_replay=False,
     alignment_mode="extension", seed_retry=False,
     intervals=None, qc_mode="shared",
-    bqsr_input="cram", qc_exit_fix=True, runtime_build_dir=None,
+    bqsr_input="cram", qc_exit_fix=True, runtime_build_dir=None, post_backend="original",
     bqsr_mode="auto", bqsr_workers=None, bqsr_build_dir=None,
     bqsr_bam_readers=None, stream_recalibration=False,
     parallel_markdup=False, sort_memory_gib=None, alignment_shards=1,
@@ -153,7 +153,8 @@ single_subj_preprocessing(
 | `gpu_memory_limit_gib` | `2` | 每个 CUDA 阶段的自有设备缓冲区预算，上限 18 GiB。清洗需至少 8 MiB，至多使用 512 MiB。VCF 校验至多使用 32 MiB。不代表整卡占用，也不限制其他项目。 |
 | `gpu_build_dir` | `None` | CUDA/JNI 构建目录，默认 `<output_dir>/gpu_build`。可复用同一 Conda prefix 的已绑定构建产物，重新核对各文件 SHA。 |
 | `intervals` | `None` | 默认完整参考。显式列表只限制 HC、genotyping 和覆盖度 QC 的区间。FASTQ 清洗、比对、重复标记和 BQSR 仍处理所给读段。此时结果标为局部调用。 |
-| `qc_mode` | `"shared"` | 共享一次 SAM 遍历计算 alignment summary 与 insert-size 两类指标。`"separate"` 分别调用原工具。覆盖度 `CollectWgsMetrics` 始终另算。 |
+| `qc_mode` | `"shared"` | 共享一次遍历计算比对与插入片段指标。原版后处理单独统计覆盖度，`"separate"` 可将各指标拆开。CUDA 后处理只支持 `"shared"`，三类指标共享一次扫描。 |
+| `post_backend` | `"original"` | 保留原版 Picard 和 GATK 命令。`"cuda"` 对完整参考、单样本默认二倍体输入启用联合质控和 CUDA 分型。此时 `qc_exit_fix` 与 `runtime_build_dir` 仅适用于原版路径。 |
 | `alignment_shards` | `1` | 整数 1–3。1 沿用单进程。2 或 3 按完整 BWA 批分片，同卡处理。需要原生 `seed` 或 `seed_bulk` 模式、CUDA 清洗、直接 BAM 及下项排序预算。每份至少 16 个逻辑 CPU、5 GiB 显存和 2 GiB 排序内存。`seed_bulk` 在本例人类参考和每片 28 个比对线程下需约 5.35 GiB 自有显存，建议按每份 6 GiB 分配。 |
 | `sort_memory_gib` | `None` | 指定直接 BAM 模式下所有 samtools 排序线程的内存总额。1–256 的整数，单位 GiB。多分片还要为每份比对预留 18 GiB，另加 8 GiB 主机余量。不指定时使用原分配。 |
 | `parallel_markdup` | `False` | 布尔值。直接 BAM 路径启用本工具的并行重复标记与索引。需至少 24 GiB 主机预算，实际需要随输入量增加。默认调用 Sambamba。 |
@@ -903,6 +904,72 @@ dev8 使用第 5.6 节中的资源预算，设置 `alignment_mode="seed"`。BWA 
 
 **整人验收**只用完整双端 FASTQ、单卡、全参考、全部质控与 PLINK 逐条回读的实际总时间。以 3,600 秒为界。复用已重校正 BAM 验证重放模式的时间单列。dev6 的整人测试未启用 dev7 选项，不能把两次运行的最快阶段相加作为一小时成绩。
 
+### 5.9 单卡联合质控和单样本分型
+
+`post_backend="cuda"` 使用一张 GPU，分两组逻辑 CPU 同时处理重校正 BAM 和 GVCF。适用范围为完整参考、一个样本、默认二倍体 HaplotypeCaller 输出和仅输出变异的 GenotypeGVCFs。若限定区间、使用独立质控命令或需要队列联合分型，请保留原版工具。这个选项不改变上游 BWA、BQSR 和 HC 的选择。
+
+#### 如何启用
+
+在完整参考的预处理配置中增加以下参数。下面读取现有的 JSON 配置并保留其中的 FASTQ、参考、已知位点和其他工具选项。两次运行分别使用空目录，便于独立计时和检查结果。
+
+```python
+import json
+import os
+from pathlib import Path
+from fudan_wgs_toolkit import single_subj_preprocessing
+
+configuration = json.loads(Path("preprocessing.private.json").read_text())
+configuration.update(
+    output_dir="/data/project/post_cuda_run",   # 本次全流程的新输出目录
+    gpu_uuid=os.environ["WGS_GPU_UUID"],        # 分配到的单张卡完整 UUID
+    gpu_memory_limit_gib=18,                    # 同卡分配给各阶段的工作区上限
+    cpu_threads=96,                             # 所有步骤共用的逻辑 CPU 上限
+    intervals=None,                             # 完整参考
+    qc_mode="shared",                           # 同一次 BAM 扫描计算三类指标
+    post_backend="cuda",                        # 质控与分型并行
+    resume=False,
+)
+result = single_subj_preprocessing(**configuration)
+summary = result["native_cuda_work"]["postprocessing"]
+print(summary["qc"]["bam_records"])
+print(summary["genotype"]["assignment"]["assigned"])
+```
+
+命令行沿用第 6 节。将相同字段写入 JSON 后执行 `single_subj_preprocessing --config preprocessing.private.json`。此阶段至少需要 8 个逻辑 CPU、17 GiB 主机内存预算和 9 GiB GPU 工作区。其他阶段可要求更多资源。质控预算需容纳每个参考碱基一个字节和额外 4 GiB 缓冲，分型单独预留 1 GiB。Linux 固定环境已包含 CUDA 12.4、CUB、HTSlib 1.16、JDK 8、GATK 4.2.0.0 和 R。首次执行时会在私有临时目录编译 CUDA 和 Java 代码。
+
+#### 各步骤的数据和计算
+
+| 步骤 | 输入与计算 | 输出 |
+|---|---|---|
+| CollectWgsMetrics | `recalibrated.bam` 要求按坐标排序，参考 FASTA 的名称、顺序和长度须与 BAM 一致。GPU 按 64 个参考碱基分块，保留跨批次的比对片段，按读段名称排除配对重叠。默认最低 MAPQ 和碱基质量均为 20，统计深度上限为 250。 | `wgs_metrics.txt` 包含深度、排除比例、覆盖比例和深度分布。原版 Picard 只接收 636 个汇总计数，完成理论灵敏度估计和格式化。 |
+| CollectMultipleMetrics | 共用上述 BAM 和参考。GPU 读取 CIGAR、碱基及配对信息，统计比对质量、错误、剪切、读段长度和插入片段分布。 | `qc.alignment_summary_metrics` 和 `qc.insert_size_metrics` 保留指标和直方图。CPU 汇总分位数，调用已安装 Picard 的 R 脚本生成两张 PDF。 |
+| GenotypeGVCFs | 读取单样本 BGZF 格式的 `sample.g.vcf.gz`。CUDA 核对并跳过标准纯参考区块，保留候选等位基因行。对无并列最优值的双等位碱基替换和插入缺失，GPU 从 PL 计算 GT 和 GQ。 | `genotyped.vcf.gz` 及其 `.tbi` 索引，供后续标准化和 PLINK 转换。 |
+
+GT、深度和直方图使用整数计算。分型适配器在临时目录中核对固定 GATK 类的 SHA-256，按参考顺序、坐标、等位基因和合并后的 PL 校验 GPU 结果，符合条件才采用。多等位、复杂变异和不匹配的记录继续走原版赋值。原版 GATK 负责后验计算、候选选择、QUAL、注释及写出。保留单个按序处理的 JVM，使高 QD 值涉及的随机数调用顺序保持稳定。运行过程不修改安装环境的 JAR。
+
+`qc.private.json` 记录输入 BAM 记录数和 CUDA 批次数。`genotype.private.json` 中 `cuda_screen.input_rows` 是输入行数，`gatk_input_rows` 是保留的候选行数。`assignment.assigned` 与 `assignment.fallback` 分别统计实际采用 GPU 结果和转交原版的赋值次数。两者的分母是进入该赋值步骤的调用数。`biallelic_gt_compared` 和 `biallelic_gq_compared` 分别统计输出中可匹配的双等位变异数量。使用 `stages/cuda_qc_genotype/complete.private.json` 的 `wall_seconds` 衡量整个阶段。两个并行程序各自的耗时不可相加。
+
+质控只覆盖默认的全样本比对统计和插入片段统计，需要至少一对可用于插入片段统计的读段。最长读段 65,535 个碱基。每批最多 3,145,728 个分块片段，最多保留 1,048,576 个未完成片段。超出这些限制、单位置累积超过 100,000 条有效输入或插入片段计数表溢出时，程序终止并保留私有错误记录。
+
+#### H200 单样本对照
+
+固定同一份完整参考、重校正 BAM 和单样本 GVCF。对照组使用 dev9 原有的三个程序（Picard 2.25.0 和 GATK 4.2.0.0），共享 96 个逻辑 CPU。新版也使用 96 个逻辑 CPU，两个进程共用一张 H200。两次运行在相同节点的不同时间执行，服务器负载可能波动。下表只比较这三个步骤，计入编译、解压、输出和校验，另有 174 秒排队时间。
+
+| 步骤 | 原版（秒） | 单卡（秒） | 耗时比 |
+|---|---:|---:|---:|
+| CollectWgsMetrics | 6,219.60 | 共用 142.33 | 43.70× |
+| CollectMultipleMetrics | 4,195.20 | 共用 142.33 | 29.47× |
+| GenotypeGVCFs | 3,969.60 | 329.26 | 12.06× |
+| 整个并行阶段 | 6,223.10 | 329.88 | 18.86× |
+
+原版分项时间来自各工具的分钟计时，精度为 0.01 分钟。两项 CUDA 质控在同一次运行中处理 936,108,268 条 BAM 记录，包含编译准备 9.22 秒、参考加载和初始化 16.99 秒、主体扫描 107.91 秒以及结果汇总等开销。三张表的全部指标均相同，覆盖度 251 行、读长 83 行和插入片段 863 行直方图逐项一致。两张 PDF 检查了有效文件结构，未比较图形像素。
+
+分型从 832,308,129 条 GVCF 记录中保留 5,431,123 条候选。共 4,478,892 次赋值直接采用 GPU 结果，占最终赋值的 94.64%，包括 3,815,390 个 SNP 和 663,502 个插入缺失。其余 253,677 次仍由原版赋值。完整的 4,732,569 条分型记录和标准化后 4,817,331 条记录分别与原版 VCF 正文逐字节一致。含 4,582,121 个常染色体变异的 PLINK BED、BIM 和 FAM 均与对照的 SHA-256 相同。计时未包括后续标准化、PLINK 转换和跨版本比对。该单人结果衡量与指定软件的复现程度，未评估独立真值集检出率。
+
+分型的 329.26 秒包括 2.99 秒准备、32.77 秒 CUDA 筛选与初步分型、277.46 秒候选处理和写出，以及 16.03 秒分型核对。后续标准化和索引另用 16.76 秒，PLINK 转换 3.32 秒。断点复用时再次核验了本阶段的命令、预算、退出码和文件绑定。
+
+先前仅对 SNP 直接赋值的一轮使用相同输入，联合阶段耗时 331.39 秒，其中 3,815,390 次采用 GPU 结果，两版最终 VCF 正文均与原版一致。两轮在共享机器上分别运行一次，耗时差异不能单独归因于扩大了 GPU 分型范围。
+
 ## 6. 命令行调用
 
 将 Python 参数名原样写成 JSON。`Path` 改为字符串，布尔值采用 JSON 的 `true/false`。例如 `preprocessing.private.json`：
@@ -1000,6 +1067,8 @@ output_dir/
 ├── alignment_shards.private.json    可选，单卡并行比对分片边界与设备预算
 ├── markdup.private.json             可选，重复标记及索引统计
 ├── hc_cuda.private.json             可选，四项 HC 设备、内核、工作区和回退计数
+├── qc.private.json                  CUDA 联合扫描记录数、批次数、设备及分阶段耗时
+├── genotype.private.json            CUDA 参考区块、分型、回退和输出核验计数
 ├── journal.private.jsonl             已提交阶段记录
 ├── stages/<stage>/                   命令、私有日志、退出与资源凭据
 ├── runtime_build/                    默认 QC 构建、源码与提交收据

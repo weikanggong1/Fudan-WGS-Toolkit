@@ -1,5 +1,7 @@
 # 原软件源码优化与第三方许可
 
+单样本 CUDA 后处理从已安装的 [Picard 2.25.0](https://github.com/broadinstitute/picard/tree/2.25.0/src/main/java/picard/analysis) 读取默认接头设置、灵敏度计算方法和绘图脚本。分型适配器仅对固定版本 [GATK 4.2.0.0 GenotypingEngine](https://github.com/broadinstitute/gatk/blob/4.2.0.0/src/main/java/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypingEngine.java) 的最终赋值调用点作临时替换。原始类由本机 GATK JAR 提供，在任务私有目录完成版本核验、加载和清理。工具包不分发生成的类文件、JAR、原始接头序列或 R 脚本。
+
 Fudan WGS Toolkit 的项目代码使用 [GPL-3.0-only](LICENSE.md)。预处理实现在固定原软件版本上提供小型源码补丁、构建器和契约；原软件及其依赖各自的许可继续适用。
 
 | 组件 | 固定来源 | 许可与仓库内保留文件 |

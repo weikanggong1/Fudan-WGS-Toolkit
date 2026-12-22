@@ -12,6 +12,8 @@
 
 ## 安装
 
+单样本预处理可设置 `post_backend="cuda"`，在一张 GPU 上合并覆盖度、比对质量和插入片段统计，同时处理 GVCF 参考区块和双等位变异的基因型。候选选择、注释和复杂分型继续使用固定版本的 GATK。配置及全样本对照见[单卡联合质控和单样本分型](docs/single_subj_preprocessing.md#59-单卡联合质控和单样本分型)。
+
 关联分析使用 Linux、NVIDIA GPU、CUDA 开发工具和 C++17 编译器。首次运行时编译本机内核。准备缓存只使用 CPU。[单样本预处理](docs/single_subj_preprocessing.md)使用独立环境。单卡扩展路径支持 CUDA 双端清洗、BWA-MEM 种子搜索与扩展、BQSR 计数与质量校正、Smith–Waterman、PairHMM 和 VCF 校验。HaplotypeCaller 可选 CUDA 加速活跃区域识别、局部组装图的窗口和边分类、单倍型生成及二倍体基因型似然计算。原版 GATK 负责图剪枝、复杂区域回退、最终分型和写出。使用 `alignment_mode="seed_bulk"` 可以让同一张卡同时处理多条候选链的扩展。可选单卡多进程比对、并行重复标记、分块读取 BAM 训练 BQSR 和完整参考序列并行检测。详见[完整单样本的并行设置](docs/single_subj_preprocessing.md#完整单样本的并行设置)。
 
 ```bash

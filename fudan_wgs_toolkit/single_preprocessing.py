@@ -312,7 +312,8 @@ def _guard_preprocessing_output(root, protected_paths, generated_builds=()):
     metadata=[root/name for name in ('run.lock','plan.private.json','journal.private.jsonl',
               'complete.private.json','bqsr_training.private.json','bqsr_sourcepatch.private.json','pairhmm.private.jsonl',
               'alignment_shards.private.json','markdup.private.json','extension.private.jsonl',
-              'bins.private.jsonl','apply.private.json','sw.private.jsonl','hc_cuda.private.json')]
+              'bins.private.jsonl','apply.private.json','sw.private.jsonl','hc_cuda.private.json',
+              'qc.private.json','genotype.private.json')]
     checked=0
     def check(path):
         nonlocal checked
@@ -522,7 +523,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                              hc_cuda_dir=None, hc_cuda_mask=15, hc_replay=False,
                              alignment_mode='extension', seed_retry=False,
                              intervals=None, qc_mode='shared', bqsr_input='cram',
-                             qc_exit_fix=True, runtime_build_dir=None,
+                             qc_exit_fix=True, runtime_build_dir=None, post_backend='original',
                              bqsr_mode='auto', bqsr_workers=None, bqsr_build_dir=None,
                              bqsr_bam_readers=None, stream_recalibration=False,
                              parallel_markdup=False, sort_memory_gib=None, alignment_shards=1,
@@ -537,6 +538,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
     ``known_sites`` is a sequence of exactly three reference-matched indexed VCFs.
     Defaults cover the complete reference for calling and autosomes for PLINK.
     ``intervals`` restricts calling and coverage QC to the selected intervals.
+    ``post_backend='cuda'`` combines BAM summaries in one CUDA scan
+    and screens reference blocks on the same GPU. GATK retains final calls.
     All paths and command logs remain private.
     A prebuilt native_cuda_dir enables CUDA seed extension, BQSR histograms,
     quality application and assembly Smith-Waterman on that same GPU. This
@@ -635,7 +638,11 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 or pairhmm_backend!='cuda' or bqsr_mode=='original' or gatk_source_patch_assets is not None):
             raise ValueError('Native CUDA requires BWA, parallel BQSR and CUDA PairHMM without competing source overlays')
         native_cuda_dir=Path(native_cuda_dir).resolve(strict=True)
-    use_cuda='cuda' in (fastq_backend,pairhmm_backend,plink_backend)
+    if post_backend not in ('original','cuda'):
+        raise ValueError('post_backend must be original or cuda')
+    if post_backend=='cuda' and (intervals is not None or qc_mode!='shared'):
+        raise ValueError('CUDA postprocessing supports full-reference shared QC only')
+    use_cuda='cuda' in (fastq_backend,pairhmm_backend,plink_backend,post_backend)
     if use_cuda and (not isinstance(gpu_uuid,str) or not re.fullmatch(
             r'GPU-[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}',gpu_uuid)):
         raise ValueError('Supply one assigned full GPU UUID for CUDA')
@@ -922,8 +929,14 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             run_haplotypecaller, select_workers)
         stage_api=Api37.checked(sys.modules[__name__],hc_io)
         qc_budget=budget_plan(cpus,budget,4,2) if qc_mode=='shared' and threads>=4 and budget>=13 else None
+        post_budget=None
+        if post_backend=='cuda':
+            from . import _preprocessing_post as post
+            post_budget=post.plan(cpus,budget,gpu_memory_limit_gib,reference)
+            post.bind(prefix,toolkit,source_files,binaries,bound)
+            qc_budget=None
         # The two QC programs and genotyping use different files and independent CPUs.
-        if pairhmm_backend=='cuda' and qc_mode=='shared' and threads>=6 and budget>=25:
+        if post_budget is None and pairhmm_backend=='cuda' and qc_mode=='shared' and threads>=6 and budget>=25:
             qc_budget=budget_plan(cpus,budget,4,3,nonheap_gib=4)
         hc_heap=min(8,max(4,int(budget/3)))
         hc_capacity=None;hc_fallback_reason=None;hc_guard_assets=None
@@ -975,7 +988,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                                      Path(sys.executable).resolve()])
                 binaries['hc_index_library']=bound(prefix/'lib/libhts.so')
         qc_assets=None
-        if qc_exit_fix:
+        if qc_exit_fix and post_budget is None:
             from ._preprocessing_runtime import build_preprocessing_runtime, qc_argv
             runtime_helper=Path(__file__).with_name('_preprocessing_runtime.py')
             runtime_source=Path(__file__).with_name('_preprocessing_runtime_assets')/'QcMain.java'
@@ -1084,11 +1097,12 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             host_memory_limit_gib=budget,host_memory_reserve_gib=host_memory_reserve_gib,
             aligner=aligner,index_prefix=str(idx),pairhmm_backend=pairhmm_backend,
             plink_backend=plink_backend,cuda_toolkit_prefix=str(toolkit) if use_cuda else None,
-            concurrent_genotyping=bool(qc_budget and qc_budget['workers']==3),
+            post_backend=post_backend,post_budget=post_budget,
+            concurrent_genotyping=bool(post_budget or (qc_budget and qc_budget['workers']==3)),
             gpu_uuid=gpu_uuid,gpu_memory_limit_gib=gpu_memory_limit_gib,
             gpu_build_dir=str(Path(gpu_build_dir).resolve()) if gpu_build_dir else None,
             intervals=selected_intervals,qc_mode=qc_mode,bqsr_input=bqsr_input,
-            qc_exit_fix=qc_exit_fix,concurrent_qc=qc_budget is not None,
+            qc_exit_fix=qc_exit_fix,concurrent_qc=bool(qc_budget or post_budget),
             runtime_build_dir=str(Path(runtime_build_dir).resolve()) if runtime_build_dir else None,
             bqsr_mode=bqsr_mode,selected_bqsr_mode=selected_bqsr_mode,bqsr_workers=training_workers,
             bqsr_build_dir=str(Path(bqsr_build_dir).resolve()) if bqsr_build_dir else None,
@@ -1372,7 +1386,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if native:native_work['smith_waterman']=cuda_workers['smith_waterman'] if cuda_workers else native.caller_stats(sw_report)
         if hc_assets is not None:
             native_work['haplotypecaller']=cuda_workers['haplotypecaller'] if cuda_workers else hc_ext.evidence(hc_report,gpu_uuid,hc_cuda_mask)
-        # Coverage and alignment QC read the same indexed BAM independently.
+        # Original QC opens the BAM twice. CUDA feeds both reductions in one pass.
         wgs=files/'wgs_metrics.txt'
         wgsargs=[]
         if selected_intervals:
@@ -1395,11 +1409,14 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                      active_cpus=len(qc_budget['cpu_sets'][0]) if qc_budget else None)
         raw,vcf=files/'genotyped.vcf.gz',files/'normalized.vcf.gz'
         genotype_cmd=gatk('GenotypeGVCFs','-R',reference,'-V',gvcf,'-O',raw,*region_args,
-            active_cpus=len(qc_budget['cpu_sets'][2]) if config['concurrent_genotyping'] else None)
+            active_cpus=len(qc_budget['cpu_sets'][2]) if qc_budget and config['concurrent_genotyping'] else None)
         genotype_outputs=[raw,Path(str(raw)+'.tbi')]
-        if qc_budget is None:
+        if post_budget:
+            native_work['postprocessing']=post.run_post(
+                run,prefix,toolkit,reference,recal,gvcf,raw,wgs,files/'qc',gpu_uuid,post_budget)
+        elif qc_budget is None:
             run.stage('wgs_metrics',[wgs_cmd],[wgs],4)
-        if qc_mode=='shared':
+        if post_budget is None and qc_mode=='shared':
             q=files/'qc'
             qcoutputs=[Path(str(q)+x) for x in ('.alignment_summary_metrics','.insert_size_metrics','.insert_size_histogram.pdf','.read_length_histogram.pdf')]
             metrics_cmd=qc('CollectMultipleMetrics','-R',reference,'-I',recal,'-O',q,
@@ -1413,7 +1430,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 run.stage('parallel_qc',[wgs_cmd,metrics_cmd],[wgs,*qcoutputs],qc_budget)
             else:
                 run.stage('alignment_insert_metrics',[metrics_cmd],qcoutputs,4)
-        else:
+        elif post_budget is None:
             qcoutputs=[files/'alignment_metrics.txt',files/'insert_metrics.txt',files/'insert_metrics.pdf']
             run.stage('alignment_insert_metrics',[qc('CollectAlignmentSummaryMetrics','-R',reference,'-I',recal,'-O',qcoutputs[0]),qc('CollectInsertSizeMetrics','-I',recal,'-O',qcoutputs[1],'-H',qcoutputs[2])],qcoutputs,4)
         if not config['concurrent_genotyping']:
@@ -1492,7 +1509,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if pairhmm_backend=='cuda':
             gpu_summary=cuda_workers['pairhmm'] if cuda_workers else _gpu_evidence(gpu_audit,gpu_uuid,pairhmm_budget)
             gpu_work=gpu_work or gpu_summary['gpu_pairs']>0
-        gpu_work=gpu_work or scan.get('cuda',{}).get('kernel_launches',0)>0
+        gpu_work=gpu_work or scan.get('cuda',{}).get('kernel_launches',0)>0 or 'postprocessing' in native_work
         result=dict(status='complete_verified',completed_utc=_utc(),scope=config['calling_scope'],
             sample_id=sample_id,gvcf=str(gvcf),vcf=str(vcf),plink_directory=str(attempt/'plink'),
             scan=scan,PLINK=verification,stages=run.events,

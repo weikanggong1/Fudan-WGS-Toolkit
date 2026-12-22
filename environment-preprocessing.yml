@@ -28,3 +28,5 @@ dependencies:
   - ninja
   - cuda-nvcc=12.4.131
   - cuda-cudart=12.4.127
+  - cuda-cudart-dev=12.4.127
+  - cuda-cccl=12.4.127
