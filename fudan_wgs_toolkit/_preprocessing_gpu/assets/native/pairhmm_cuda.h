@@ -47,7 +47,7 @@ typedef struct {
  * max_device_bytes bounds allocations owned by this context (minimum 1 MiB).
  * max_batch_pairs bounds simultaneous blocks/results; memory may reduce it.
  * use_double_precision != 0 is rejected; low FP32 likelihoods are explicitly
- * counted CPU-double fallbacks following GKL 0.8.6 MIN_ACCEPTED=1e-28f.
+ * counted double replays following GKL 0.8.6 MIN_ACCEPTED=1e-28f.
  * GPU NaN/Inf/negative probabilities are fatal and separately counted.
  * Memory snapshots are whole-device observations; valid=0 means unknown.
  * owned fields count successful cudaMalloc buffers, excluding driver overhead. */
@@ -62,6 +62,13 @@ int phmm_cuda_compute(phmm_cuda_context *context,
 void phmm_cuda_destroy(phmm_cuda_context *context);
 /* Returns cumulative successful and partial-call counters for this context. */
 int phmm_cuda_get_stats(const phmm_cuda_context *context, phmm_stats *stats);
+/* Optional JNI input staging. Fill exactly payload_bytes with the five arrays
+ * of each read in field order followed by every haplotype. The borrowed region
+ * remains valid until the next reservation, computation or destruction. */
+uint8_t *phmm_cuda_stage_input(phmm_cuda_context *context, uint32_t nr, uint32_t nh,
+                             size_t payload_bytes, char *error, size_t capacity);
+/* Additional cumulative statistic without changing the v1 phmm_stats layout. */
+uint64_t phmm_cuda_gpu_double_pairs(const phmm_cuda_context *context);
 const char *phmm_cuda_provider(void);
 
 /* Independent scalar, row-major CPU oracle; double recurrence and GKL 0.8.6

@@ -210,7 +210,8 @@ public class IntelPairHmm implements PairHMMNativeBinding {
         boolean gpu=mode.equals("forceGPU") || (!settings.useDoublePrecision && pairs>=minGpuPairs && cells>=minGpuCells);
         if(gpu) {
             ensureCuda();
-            try { computeNative(context,reads,haps,output); }
+            long payloadBytes=Math.addExact(Math.multiplyExact(readLengths,5L),hapLengths);
+            try { computePackedNative(context,reads,haps,output,payloadBytes); }
             catch(RuntimeException error) { try { audit("gpu_failed"); } catch(RuntimeException observe) { error.addSuppressed(observe); } throw error; }
             ++gpuCalls; gpuPairs=Math.addExact(gpuPairs,pairs); gpuCells=Math.addExact(gpuCells,cells);
         } else {
@@ -243,7 +244,7 @@ public class IntelPairHmm implements PairHMMNativeBinding {
     }
 
     private static native long createNative(int device,int maxThreads);
-    private static native void computeNative(long context,ReadDataHolder[] reads,HaplotypeDataHolder[] haps,double[] output);
+    private static native void computePackedNative(long context,ReadDataHolder[] reads,HaplotypeDataHolder[] haps,double[] output,long payloadBytes);
     private static native String statsNative(long context);
     private static native void destroyNative(long context);
 }

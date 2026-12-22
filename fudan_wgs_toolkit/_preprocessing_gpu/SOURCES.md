@@ -17,12 +17,15 @@ GATK 4.2.0.0 依赖 GKL 0.8.6 与 gatk-native-bindings 1.0.0。
 match-to-match 概率使用独立 float/double Jacobian 查表，步长1e-4、容差8。
 FP32 初值 `2^120 / haplotype_length`，double 初值 `2^1020 / haplotype_length`。
 最终对最后一行 M 与 insertion 状态分别求和，去掉初始常数的 log10。
-缩放后的 FP32 概率低于 `1e-28f` 时，按 GKL 规则显式以 CPU double 重算并计数。
-GPU 故障直接报错；请求全双精度 GPU 时直接拒绝。
+缩放后的 FP32 概率低于 `1e-28f` 时，按 GKL 规则以双精度重算并计数。一个子批次内有至少 4 对需要重算且合计达到 65,536 个矩阵单元时，可复用设备上的输入，通过单独的 CUDA FP64 波前重算。CPU 和 GPU 使用相同的双精度查表、递推式、末行累加顺序和主机端对数函数。组合数量或矩阵单元较少、设备不支持内存映射或双精度工作区超出预算时，沿用 CPU 双精度重算。CUDA 运行错误直接报错。入口仍拒绝全批次强制双精度请求。
+
+JNI 根据本批数据的实际长度，把每条读段的碱基和四个质量数组、每条单倍型的碱基直接写入上下文复用的输入缓冲区。长度和原始输入字节数在 Java 与 JNI 各核对一次。每批只上传一份包含元数据的输入。支持统一寻址和映射主机内存的设备可把每对的末行结果直接写入映射区，主机在流同步后读取。映射区最多占用 1 MiB 页锁定主机内存。设备输入和重算工作区共用一次分配，保留在同一上下文中供后续批次复用。
+
+`gpu_pairs` 与 `gpu_dp_cells` 统计初次计算的读段和单倍型组合数、逻辑矩阵单元数。双精度重算按位置分别计入 `gpu_double_fallback_pairs` 和 `cpu_double_fallback_pairs`。两者之和不超过初次组合数。`gpu_kernel_launches` 包括双精度内核。`d2h_bytes` 计量回传的有效数据字节，包含映射内存写入，等于初次组合数乘 4 加上 GPU 双精度重算组合数乘 8。没有候选组合且适配器正常关闭的上下文记录为 `idle_contexts`，不会增加 GPU 工作计数。
 
 组件自测包含人工解析例、变长序列、N、indel、Phred无符号掩码、低概率和批次余数。
 
 参考：McKenna et al. Genome Research 20:1297–1303 (2010), doi:10.1101/gr.107524.110；
 DePristo et al. Nature Genetics 43:491–498 (2011), doi:10.1038/ng.806。
 
-This bundle includes only the fixed packed-H2D initialization-barrier implementation and the adaptive Java/JNI interface. The unsafe wavefront v1 source is excluded. The recurrence is FP32 (not TF32), with counted CPU-double recalculation only for the upstream low-probability rule. GKL remains an external Conda-installed CPU dependency.
+波前递推使用 FP32，关闭乘加收缩，并在首次读取共享内存前同步所有线程。计算需要保持与原始单精度算法相同的舍入顺序，因此不使用 TF32。原始 GKL 由外部 Conda 环境提供。

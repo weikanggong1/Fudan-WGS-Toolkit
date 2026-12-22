@@ -1,11 +1,23 @@
 """Build the optional own traversal guard with existing original GATK/JDK8.
 
-This builds no HC optimization or scientific overlay and reads no BAM/FASTA.
+The bundled observer is activated only by explicit ordered replay. The build
+reads no BAM/FASTA and does not replace any original GATK class.
 """
 from __future__ import annotations
 import argparse, hashlib, json, math, os, shutil, zipfile
 from pathlib import Path
 _ENTRYPOINT='HCMappedStartGuard'
+REPLAY_MAIN='org.fudan.wgs.hc.guard.Replay'
+_PREMAIN='Premain-Class: '+REPLAY_MAIN+'Agent'
+_SOURCES={'assets/'+name+'.java' for name in
+          ('HCMappedStartGuard','HCParallelGuard','HcGuardProbe','Replay','ReplayAgent','Watch')}
+_GUARD_CLASSES = {
+    'HCMappedStartGuard.class', 'HCMappedStartGuard$Counts.class',
+    'HCMappedStartGuard$CountedSHA.class', 'HcGuardProbe.class',
+    'HCParallelGuard.class', 'HCParallelGuard$Layout.class',
+    'HCParallelGuard$Start.class', 'HCParallelGuard$Block.class', 'HCParallelGuard$ResultHash.class',
+} | {'org/fudan/wgs/hc/guard/'+name+'.class' for name in
+     ('Replay','ReplayAgent','ReplayAgent$1','ReplayAgent$1$1','Watch')}
 _ASSET_SCHEMA='fudan-hc-contig-guard-assets-v1'
 _BUILD_SCHEMA='fudan-hc-contig-guard-build-v1'
 _SOURCE_SCHEMA='fudan-hc-contig-guard-source-v1'
@@ -55,7 +67,7 @@ def build_preprocessing_hc_guard(conda_prefix, build_dir, *, cpu_affinity=None,
     gatk=jars[0]
     source_manifest=package/'source_manifest.json'
     manifest=json.loads(source_manifest.read_text())
-    if manifest.get('schema')!=_SOURCE_SCHEMA:
+    if manifest.get('schema')!=_SOURCE_SCHEMA or set(manifest['files'])!=_SOURCES:
         raise RuntimeError('Use the packaged parallel HC guard source manifest')
     records={p.name:digest(p) for p in sorted((prefix/'conda-meta').glob('*.json'))}
     output.mkdir(parents=True,mode=0o700)
@@ -83,7 +95,9 @@ def build_preprocessing_hc_guard(conda_prefix, build_dir, *, cpu_affinity=None,
         runner.stage('javac',[[str(tools['javac']),'-J-Xmx512m','-proc:none','-source','8','-target','8',
                               '-cp',str(gatk),'-d',str(classes),*map(str,sources)]],[],1)
         adapter=output/'fudan-hc-guard.jar'
-        runner.stage('jar',[[str(tools['jar']),'cf',str(adapter),'-C',str(classes),'.']],[adapter],1)
+        premain=output/'agent.mf'
+        premain.write_text(_PREMAIN+'\n\n',encoding='ascii')
+        runner.stage('jar',[[str(tools['jar']),'cfm',str(adapter),str(premain),'-C',str(classes),'.']],[adapter],1)
         classpath=str(adapter)+':'+str(gatk)
         probe=output/'probe.private.json'
         runner.stage('probe',[[str(tools['java']),'-Xmx512m','-XX:ActiveProcessorCount='+str(len(cpus)),
@@ -97,7 +111,7 @@ def build_preprocessing_hc_guard(conda_prefix, build_dir, *, cpu_affinity=None,
         import zipfile
         with zipfile.ZipFile(adapter) as built:
             class_sha={n:hashlib.sha256(built.read(n)).hexdigest() for n in built.namelist() if n.endswith('.class')}
-        if set(class_sha)!={'HCMappedStartGuard.class','HCMappedStartGuard$Counts.class','HCMappedStartGuard$CountedSHA.class','HcGuardProbe.class'}:
+        if set(class_sha)!=_GUARD_CLASSES:
             raise RuntimeError('Guard build omitted or added Java classes')
         if records!={p.name:digest(p) for p in sorted((prefix/'conda-meta').glob('*.json'))}:
             raise RuntimeError('Conda package records changed during adapter build')
@@ -136,7 +150,7 @@ def verify_hc_guard_assets(assets, *, conda_prefix=None, gatk_jar=None):
     if assets.get('builder_sha256')!=digest(__file__) or assets.get('source_manifest_sha256')!=digest(manifest):
         raise RuntimeError('Guard builder or packaged source manifest changed')
     source=json.loads(manifest.read_text())
-    if source.get('schema')!=_SOURCE_SCHEMA or type(source.get('files')) is not dict or len(source['files'])!=2:
+    if source.get('schema')!=_SOURCE_SCHEMA or type(source.get('files')) is not dict or set(source['files'])!=_SOURCES:
         raise RuntimeError('Guard source manifest incomplete')
     for rel,sha in source['files'].items():
         p=Path(rel)
@@ -167,16 +181,35 @@ def verify_hc_guard_assets(assets, *, conda_prefix=None, gatk_jar=None):
     if gatk_jar is not None and Path(assets['gatkJar']).resolve()!=Path(gatk_jar).resolve(strict=True):raise RuntimeError('Guard original GATK jar differs')
     if assets.get('classpath')!=assets['adapterJar']+':'+assets['gatkJar'] or assets.get('original_GATK_version')!='4.2.0.0':raise RuntimeError('Guard classpath/version differs')
     with zipfile.ZipFile(assets['adapterJar']) as archive:
+        files=[n for n in archive.namelist() if not n.endswith('/')]
+        if (len(files)!=len(_GUARD_CLASSES)+1 or set(files)!=_GUARD_CLASSES|{'META-INF/MANIFEST.MF'}
+                or _PREMAIN.encode('ascii') not in archive.read('META-INF/MANIFEST.MF').splitlines()):
+            raise RuntimeError('Unexpected HC guard archive or replay observer')
         classes={n:hashlib.sha256(archive.read(n)).hexdigest() for n in archive.namelist() if n.endswith('.class')}
-    if set(classes)!={'HCMappedStartGuard.class','HCMappedStartGuard$Counts.class','HCMappedStartGuard$CountedSHA.class','HcGuardProbe.class'} or classes!=assets.get('class_sha256'):
+    if set(classes)!=_GUARD_CLASSES or classes!=assets.get('class_sha256'):
         raise RuntimeError('Guard own complete class closure differs')
     return assets
 
 
-def guard_scan_argv(assets, *, bam, fai, hc_command_json, output_json, conda_prefix=None, gatk_jar=None):
+def guard_scan_argv(assets, *, bam, fai, hc_command_json, output_json, conda_prefix=None,
+                    gatk_jar=None, workers=1, replay_starts=None):
     assets=verify_hc_guard_assets(assets,conda_prefix=conda_prefix,gatk_jar=gatk_jar)
-    return [assets['java'],'-Xmx1g','-XX:ActiveProcessorCount=1','-XX:ParallelGCThreads=1','-cp',assets['classpath'],_ENTRYPOINT,
-            str(bam),str(fai),assets['gatkJar'],assets['sha256']['gatkJar'],str(hc_command_json),str(output_json)]
+    if type(workers) is not int or not 1<=workers<=48:
+        raise ValueError('Invalid HC guard worker count')
+    parallel=workers>1
+    if replay_starts is not None and not parallel:
+        raise ValueError('Ordered HC replay needs a parallel guard')
+    args=[assets['java'], '-Xmx2g' if parallel else '-Xmx1g',
+          '-XX:ActiveProcessorCount='+str(workers), '-XX:ParallelGCThreads=1',
+          '-cp',assets['classpath'],'HCParallelGuard' if parallel else _ENTRYPOINT,
+          str(bam),str(fai),assets['gatkJar'],assets['sha256']['gatkJar'],str(hc_command_json),str(output_json)]
+    if parallel:
+        import sys
+        args.insert(1,'-Dfudan.guard.python='+str(Path(sys.executable).resolve(strict=True)))
+        args.append(str(workers))
+        if replay_starts is not None:
+            args.append(str(replay_starts))
+    return args
 
 
 def main(argv=None):

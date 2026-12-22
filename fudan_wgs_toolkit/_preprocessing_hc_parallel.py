@@ -249,7 +249,11 @@ def _strict_session_members(lease):
         try:
             if directory.stat().st_uid!=lease.uid:continue
             row=_proc_snapshot(int(directory.name))
-        except FileNotFoundError:continue  # A vanished process cannot be signalled.
+        except (FileNotFoundError, ProcessLookupError):
+            # Linux can return either ENOENT or ESRCH when a process exits
+            # after the directory listing but before /proc/<pid>/stat.
+            # The unreaped owned root is verified before and after this scan.
+            continue
         except (PermissionError,OSError,ValueError,IndexError) as error:
             raise BindingError('same-UID process identity enumeration is unknown') from error
         need(row['uid']==lease.uid,'UID changed during process enumeration',BindingError)
@@ -276,7 +280,7 @@ def cleanup_owned(lease,api,grace_seconds=5):
             for pid,before in members.items():
                 lease.verify()
                 try:now=_proc_snapshot(pid)
-                except FileNotFoundError:continue
+                except (FileNotFoundError, ProcessLookupError):continue
                 need((now['uid'],now['start'],now['sid'])==(before['uid'],before['start'],before['sid']),'owned member PID identity changed; refuse signal',BindingError)
                 if now['state'] in ('Z','X'):continue
                 try:os.kill(pid,sig)
@@ -374,8 +378,9 @@ def parallel_stage(runner, api, name, commands, outputs, budget, *, poll_seconds
     directory.mkdir(parents=True);began=time.monotonic();leases=[];active=[];streams=[];exits=[None]*len(commands);peak=None
     record={'stage':name,'commands':commands,'started_utc':api.stage_module._utc(),
             'status':'running','concurrent_processes':len(commands),
-            'concurrent_original_JVMs':len(commands) if 'heap_gib_per_worker' in budget else 0,
+            'concurrent_original_JVMs':len(commands) if 'heap_gib_per_worker' in budget and 'gpu_bytes' not in budget else 0,
             'budget':budget,'actual_waits':[]}
+    if 'gpu_bytes' in budget:record['concurrent_cuda_JVMs']=len(commands)
     api.atomic(directory/'started.private.json',record)
     try:
         for i,command in enumerate(commands):
@@ -425,8 +430,15 @@ def parallel_stage(runner, api, name, commands, outputs, budget, *, poll_seconds
 
 COMMAND_RE=re.compile(rb'^##GATKCommandLine=<ID=HaplotypeCaller,CommandLine="([^"\r\n]*)",Version="4\.2\.0\.0",Date="([^"\r\n]*)">\n$')
 
-def header_command(line, expected_output, expected_contigs):
-    match=COMMAND_RE.fullmatch(line);need(match is not None,'unsupported HC command header structure/version',BindingError)
+# An unpacked HaplotypeCallerEngine class can lack JAR manifest metadata.
+# Admit this spelling only for the independently SHA-pinned CUDA overlay.
+UNVERSIONED_RE=re.compile(COMMAND_RE.pattern.replace(rb'4\.2\.0\.0',b'Unavailable'))
+
+def header_command(line, expected_output, expected_contigs, *, cuda_overlay=False):
+    match=COMMAND_RE.fullmatch(line)
+    missing_version=match is None
+    if missing_version and cuda_overlay:match=UNVERSIONED_RE.fullmatch(line)
+    need(match is not None,'unsupported HC command header structure/version',BindingError)
     date=match.group(2).decode('ascii');date_match=re.fullmatch(r'([A-Za-z]+) ([0-9]{1,2}), ([0-9]{4}) ([0-9]{1,2}):([0-9]{2}):([0-9]{2}) (AM|PM) ([A-Z]{2,6})',date)
     need(date_match is not None,'invalid original Date format',BindingError)
     month,day,year,hour,minute,second,ampm,zone=date_match.groups();months=('January','February','March','April','May','June','July','August','September','October','November','December')
@@ -442,13 +454,14 @@ def header_command(line, expected_output, expected_contigs):
     while i<len(tokens):
         if tokens[i]=='--intervals':i+=2;continue
         normalized.append('<OUTPUT>' if tokens[i]==str(expected_output) else tokens[i]);i+=1
-    return tuple(normalized)
+    return tuple(normalized)+(missing_version,) if cuda_overlay else tuple(normalized)
 
 
 class Shard:
-    def __init__(self,path,contigs,dictionary,*,interval_argument=None,maximum_line=4*2**20,maximum_header=16*2**20):
+    def __init__(self,path,contigs,dictionary,*,interval_argument=None,cuda_overlay=False,maximum_line=4*2**20,maximum_header=16*2**20):
         self.path=Path(path);self.contigs=tuple(contigs);self.interval_arguments=(str(interval_argument),) if interval_argument is not None else self.contigs;self.allowed=set(contigs);self.dictionary=dictionary;self.rank={x[0]:i for i,x in enumerate(dictionary)};self.length=dict(dictionary);self.maximum_line=maximum_line;self.maximum_header=maximum_header;self.rows=0;self.observed_contigs=set();self.body_sha=hashlib.sha256();self.last=None;self.last_refblock_end=None;self.last_refblock_contig=None
         self.stream=gzip.open(path,'rb');self.header=[];self.command=None;self.normalized_command=None;self.column_line=None;self.first=None
+        self.cuda_overlay=cuda_overlay
         try:self._header()
         except BaseException:self.close();raise
     def _line(self):
@@ -459,7 +472,7 @@ class Shard:
         while True:
             b=self._line();need(b,'missing VCF header/EOF',BindingError);total+=len(b);need(total<=self.maximum_header,'header bound exceeded',BindingError)
             if b.startswith(b'##GATKCommandLine='):
-                commands+=1;self.command=b;self.normalized_command=header_command(b,self.path,self.interval_arguments);continue
+                commands+=1;self.command=b;self.normalized_command=header_command(b,self.path,self.interval_arguments,cuda_overlay=self.cuda_overlay);continue
             self.header.append(b)
             if b.startswith(b'#CHROM\t'):
                 self.column_line=b;need(len(b.rstrip(b'\n').split(b'\t'))==10,'default single-sample GVCF requires10 columns',BindingError);break
@@ -468,6 +481,11 @@ class Shard:
     def next(self):
         b=self._line()
         if not b:return None
+        key=self.accept(b)
+        self.body_sha.update(b)
+        return key,b
+    def accept(self,b):
+        need(len(b)<=self.maximum_line and b.endswith(b'\n'),'truncated/unbounded GVCF line',BindingError)
         need(not b.startswith(b'#'),'header after GVCF records',BindingError);fields=b[:-1].split(b'\t');need(len(fields)==10,'GVCF sample/column count changed',BindingError)
         try:contig=fields[0].decode('utf-8');pos=int(fields[1])
         except (UnicodeDecodeError,ValueError) as error:raise BindingError('invalid GVCF coordinate syntax') from error
@@ -479,19 +497,21 @@ class Shard:
         need(pos<=end<=self.length[contig],'END/REF extent outside dictionary',BindingError)
         if self.last_refblock_contig==contig:need(pos>self.last_refblock_end,'overlapping reference blocks',BindingError)
         self.last_refblock_contig=contig if fields[4]==b'<NON_REF>' and endings else None;self.last_refblock_end=end if self.last_refblock_contig else None
-        self.observed_contigs.add(contig);self.last=key;self.rows+=1;self.body_sha.update(b);return key,b
+        self.observed_contigs.add(contig);self.last=key;self.rows+=1;return key
     def close(self):self.stream.close()
 
 
-def merge_shards(shards, groups, dictionary, destination, *, tick=lambda:None, api=None, output_bindings=None, interval_arguments=None):
+def merge_shards(shards, groups, dictionary, destination, *, tick=lambda:None, api=None, output_bindings=None, interval_arguments=None, worker_limit=4, cuda_overlay=False, ordered_prefix=None):
     """Raw-line k-way merge: no reformatting, genotype parsing, or row tables.
 
     Preserve EVERY original HC shard GATKCommandLine byte-for-byte.
     All non-command headers must match exactly. No unexecuted serial
     command is created, and no header is presented as the final serial scope.
     """
-    need(len(shards)==len(groups) and 1<len(shards)<=4,'missing/extra shard file',BindingError)
+    need(2<=worker_limit<=48 and len(shards)==len(groups) and 1<len(shards)<=worker_limit,'missing/extra shard file',BindingError)
     flattened=[x for g in groups for x in g];names=[x[0] for x in dictionary]
+    if ordered_prefix is not None:
+        need(flattened==names and all(groups),'ordered HC requires consecutive whole contigs',BindingError)
     need(len(flattened)==len(names) and len(set(flattened))==len(names) and set(flattened)==set(names),'dictionary partition gap/duplicate',BindingError)
     if output_bindings is not None:
         need(api is not None and len(output_bindings)==len(shards),'closed shard bindings required',BindingError)
@@ -499,46 +519,69 @@ def merge_shards(shards, groups, dictionary, destination, *, tick=lambda:None, a
     readers=[];began=time.monotonic();last_tick=began
     try:
         need(interval_arguments is None or len(interval_arguments)==len(groups),'actual interval argument closure incomplete',BindingError)
-        for index,(p,g) in enumerate(zip(shards,groups)):readers.append(Shard(p,g,dictionary,interval_argument=None if interval_arguments is None else interval_arguments[index]))
+        for index,(p,g) in enumerate(zip(shards,groups)):readers.append(Shard(p,g,dictionary,interval_argument=None if interval_arguments is None else interval_arguments[index],cuda_overlay=cuda_overlay))
         first=readers[0]
         for reader in readers[1:]:need(reader.header==first.header and reader.normalized_command==first.normalized_command,'non-command header or expanded scientific defaults differ',BindingError)
         destination=Path(destination);need(not destination.exists(),'merged destination already exists',BindingError)
-        count=0;digest=hashlib.sha256()
+        count=0;digest=hashlib.sha256();extra={}
+        def observe():
+            nonlocal last_tick
+            now=time.monotonic()
+            if now-last_tick>=.25:tick();last_tick=now
         with destination.open('xb') as output:
             def write(b):output.write(b);digest.update(b)
             for b in first.header[:-1]:write(b)
             for reader in readers:write(reader.command)
-            write(first.header[-1]);pending=[]
-            for i,reader in enumerate(readers):
-                item=reader.next()
-                if item is not None:heapq.heappush(pending,(item[0],i,item[1]))
-            while pending:
-                key,i,line=heapq.heappop(pending);write(line);count+=1
-                item=readers[i].next()
-                if item is not None:heapq.heappush(pending,(item[0],i,item[1]))
-                now=time.monotonic()
-                if now-last_tick>=.25:tick();last_tick=now
+            write(first.header[-1])
+            if ordered_prefix is not None:
+                from ._preprocessing_hc_merge import copy_ordered
+                count,extra['ordered_scan']=copy_ordered(readers,write,observe,ordered_prefix,destination.parent)
+            else:
+                pending=[]
+                for i,reader in enumerate(readers):
+                    item=reader.next()
+                    if item is not None:heapq.heappush(pending,(item[0],i,item[1]))
+                while pending:
+                    key,i,line=heapq.heappop(pending);write(line);count+=1
+                    item=readers[i].next()
+                    if item is not None:heapq.heappush(pending,(item[0],i,item[1]))
+                    observe()
             output.flush();os.fsync(output.fileno())
         tick();need(count==sum(r.rows for r in readers),'merged output dropped records')
         if output_bindings is not None:
             for b in output_bindings:api.verify(b)
-        return {'status':'raw_records_merged_complete_EOF_no_scientific_equivalence_claim','records':count,'decoded_sha256':digest.hexdigest(),'shards':[{'records':r.rows,'body_ordered_sha256':r.body_sha.hexdigest()} for r in readers],'all_gzip_sources_read_to_EOF_CRC':True,'wall_seconds':time.monotonic()-began,'every_actual_HC_shard_command_header_preserved_raw':True,'observed_contigs':tuple(name for name,length in dictionary if any(name in r.observed_contigs for r in readers))}
+        return {**extra,'status':'raw_records_merged_complete_EOF_no_scientific_equivalence_claim','records':count,'decoded_sha256':digest.hexdigest(),'shards':[{'records':r.rows,'body_ordered_sha256':r.body_sha.hexdigest()} for r in readers],'all_gzip_sources_read_to_EOF_CRC':True,'wall_seconds':time.monotonic()-began,'every_actual_HC_shard_command_header_preserved_raw':True,'observed_contigs':tuple(name for name,length in dictionary if any(name in r.observed_contigs for r in readers))}
     finally:
         for reader in readers:reader.close()
 
 
-def compress_index_readback(runner,api,plain,final,expected_decoded_sha256,observed_contigs,*,bgzip_binding,tabix_binding,dictionary):
+def compress_index_readback(runner,api,plain,final,expected_decoded_sha256,observed_contigs,*,bgzip_binding,tabix_binding,dictionary,bgzip_threads=1):
+    need(type(bgzip_threads) is int and 1<=bgzip_threads<=len(runner.cpuset),'Invalid bgzip CPU count')
+    # The digest remains in reference order. Throttle process-table
+    # scans, never the bytes read, SHA checks or mandatory final sample.
+    previous=time.monotonic()
+    def observe(final_sample=False):
+        nonlocal previous
+        now=time.monotonic()
+        if final_sample or now-previous>=.25:
+            monitor(runner,api,[],1)
+            previous=now
     bgzip=api.verify(bgzip_binding);tabix=api.verify(tabix_binding);plain=Path(plain);final=Path(final)
     need(str(final)==str(plain)+'.gz','run-local .vcf.gz role required',BindingError)
     if final.exists():need((runner.root/'stages/HaplotypeCaller_bgzip/complete.private.json').is_file(),'uncommitted final GVCF already exists',BindingError)
-    runner.stage('HaplotypeCaller_bgzip',[[str(bgzip),'-@','1','-l','2','-k',str(plain)]],[final],1)
+    runner.stage('HaplotypeCaller_bgzip',[[str(bgzip),'-@',str(bgzip_threads),'-l','2','-k',str(plain)]],[final],1)
     runner.stage('HaplotypeCaller_tabix',[[str(tabix),'-p','vcf',str(final)]],[Path(str(final)+'.tbi')],1)
     digest=hashlib.sha256();total=0
-    with gzip.open(final,'rb') as source:
-        while True:
-            block=source.read(1<<20)
-            if not block:break
-            digest.update(block);total+=len(block);monitor(runner,api,[],1)
+    if bgzip_threads > 1:
+        from ._preprocessing_hc_merge import decoded_bgzf
+        with contextlib.closing(decoded_bgzf(final, min(8,bgzip_threads))) as blocks:
+            for block in blocks:
+                digest.update(block);total+=len(block);observe()
+    else:
+        with gzip.open(final,'rb') as source:
+            for block in iter(lambda:source.read(1<<20),b''):
+                digest.update(block);total+=len(block);observe()
+    observe(True)
     need(digest.hexdigest()==expected_decoded_sha256,'BGZF full decoded readback differs from merged bytes',BindingError)
     runner.stage('HaplotypeCaller_index_names',[[str(tabix),'-l',str(final)]],[],1)
     names_log=runner.root/'stages/HaplotypeCaller_index_names/0.log'
@@ -557,7 +600,8 @@ def compress_index_readback(runner,api,plain,final,expected_decoded_sha256,obser
     with query_log.open('rb') as source:
         indexed=hashlib.sha256()
         for block in iter(lambda:source.read(1<<20),b''):
-            indexed.update(block);monitor(runner,api,[],1)
+            indexed.update(block);observe()
+    observe(True)
     need(indexed.hexdigest()==expected_decoded_sha256,'original tabix full-index query omitted/reordered/changed VCF bytes',BindingError)
     return {'status':'BGZF_EOF_and_original_tabix_full_index_readback_match','decoded_bytes':total,'decoded_sha256':digest.hexdigest(),'gvcf':api.bound(final),'tbi':api.bound(str(final)+'.tbi'),'index_names':api.bound(names_log),'full_index_readback':api.bound(query_log),'query_regions':api.bound(bed) if names else None,'all_tool_actual_waits_recorded_by_Runner':True}
 

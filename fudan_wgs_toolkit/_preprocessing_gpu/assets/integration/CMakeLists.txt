@@ -8,7 +8,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fnit_cuda_shared_rules.cmake"
 set(CMAKE_USER_MAKE_RULES_OVERRIDE_CUDA
   "${CMAKE_CURRENT_BINARY_DIR}/fnit_cuda_shared_rules.cmake")
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 80 CACHE STRING "CUDA architecture for the authorized A100")
+  set(CMAKE_CUDA_ARCHITECTURES "80;86;90" CACHE STRING "CUDA target architectures")
 endif()
 project(fnit_pairhmm_integration LANGUAGES CXX CUDA)
 if(NOT DEFINED ENV{CONDA_PREFIX})

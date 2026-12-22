@@ -3,6 +3,10 @@
   "original_guard50_source_sha256": "f3d343db8e7359d191fa2468d116dcee0af19d02be8ef96552344137fe9c37bc",
   "files": {
     "assets/HCMappedStartGuard.java": "f3d343db8e7359d191fa2468d116dcee0af19d02be8ef96552344137fe9c37bc",
-    "assets/HcGuardProbe.java": "1a361e2bf4e9e210ae8c92b2d43298f08a8b2a85d7ea4ff7fc6546b507608928"
+    "assets/HcGuardProbe.java": "1a361e2bf4e9e210ae8c92b2d43298f08a8b2a85d7ea4ff7fc6546b507608928",
+    "assets/HCParallelGuard.java": "4e149c510ed73eb34ef5d14f0d397e2e6bd05dc4515a65decd2a6ca82bfcdde5",
+    "assets/Replay.java": "432c18973eb52026b9e896b37206c91a9ab234a66dbd38b308ac77ec2953ec08",
+    "assets/ReplayAgent.java": "3bdf79e23b966c78755a837ea174d0fbd11fb59b8f933a0c9d24f874c3255e98",
+    "assets/Watch.java": "9e9c0badd724553ac70ce8e8dcb50048bc95cd0de46488f0785a4dce771f98f6"
   }
 }

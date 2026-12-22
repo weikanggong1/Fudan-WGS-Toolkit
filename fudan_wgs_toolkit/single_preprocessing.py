@@ -1,7 +1,7 @@
 """One subject's paired FASTQ -> GVCF/VCF -> verified autosomal PLINK.
 
-Conda supplies the established open-source callers. The optional project CUDA
-PairHMM is experimental; real sparse workloads currently favor original GKL.
+Conda supplies the established open-source callers. CUDA can clean paired
+reads, evaluate PairHMM likelihoods and verify the VCF before PLINK readback.
 All commands and evidence are local and may contain sensitive identifiers.
 """
 from __future__ import annotations
@@ -306,11 +306,13 @@ def _guard_preprocessing_output(root, protected_paths, generated_builds=()):
             if item['inode']>0:file_keys.add((item['device'],item['inode']))
     if not root.exists():return
     if not root.is_dir():raise ValueError('output_dir must be a directory')
-    directories=[root/name for name in ('files','tmp','stages','finalization','runtime_build','bqsr_build','gpu_build','hc_guard_build')]
+    directories=[root/name for name in ('files','tmp','stages','finalization','runtime_build','bqsr_build','gpu_build','hc_guard_build','markdup_build','bwa_split_build')]
     generated=[Path(path).absolute() for path in generated_builds
                if Path(path).absolute()!=root and root in Path(path).absolute().parents]
     metadata=[root/name for name in ('run.lock','plan.private.json','journal.private.jsonl',
-              'complete.private.json','bqsr_training.private.json','bqsr_sourcepatch.private.json','pairhmm.private.jsonl')]
+              'complete.private.json','bqsr_training.private.json','bqsr_sourcepatch.private.json','pairhmm.private.jsonl',
+              'alignment_shards.private.json','markdup.private.json','extension.private.jsonl',
+              'bins.private.jsonl','apply.private.json','sw.private.jsonl','hc_cuda.private.json')]
     checked=0
     def check(path):
         nonlocal checked
@@ -388,6 +390,11 @@ class _Runner:
             return parallel_stage(self,api,name,commands,outputs,future_gib)
         directory=self.root/'stages'/name
         receipt=directory/'complete.private.json'
+        if not directory.exists():
+            for path in outputs:
+                path=Path(path)
+                if path.parent==self.root and path.name.endswith(('.private.jsonl','.private.json')) and (path.is_symlink() or path.exists()):
+                    raise ValueError('Fresh stage requires a new private audit file: '+path.name)
         if receipt.exists():
             saved=json.loads(receipt.read_text())
             if (saved.get('commands') != commands or saved.get('stage') != name
@@ -409,6 +416,14 @@ class _Runner:
         controller_before=resource.getrusage(resource.RUSAGE_SELF)
         record=dict(stage=name,started_utc=_utc(),commands=commands,admission=limits,
                     future_peak_gib=future_gib,status='running')
+        stage_env = self.env
+        if name == 'HaplotypeCaller' and self.config.get('pairhmm_backend') == 'cpu':
+            # Intel GKL caps PairHMM at omp_get_max_threads(), even with an
+            # explicit GATK thread request. Keep this setting local to HC.
+            count = len(self.cpuset)
+            stage_env = dict(self.env, OMP_NUM_THREADS=str(count),
+                             OMP_THREAD_LIMIT=str(count), OMP_DYNAMIC='FALSE')
+            record['pairhmm_thread_budget'] = count
         atomic(directory/'started.private.json',record)
         maximum=None; exits=[]; pss_diagnostics={}
         process=None
@@ -420,7 +435,7 @@ class _Runner:
             for number,command in enumerate(commands):
                 with (directory/(str(number)+'.log')).open('wb') as stream:
                     process=subprocess.Popen(command,stdout=stream,stderr=subprocess.STDOUT,
-                        env=self.env,start_new_session=True,preexec_fn=setup,cwd=self.root)
+                        env=stage_env,start_new_session=True,preexec_fn=setup,cwd=self.root)
                     while process.poll() is None:
                         used=_pss(_descendants(process.pid)|{os.getpid()},diagnostics=pss_diagnostics)
                         if used is not None:
@@ -477,15 +492,40 @@ def _gpu_evidence(path,uuid,budget):
     return gpu_evidence(path,uuid,budget)
 
 
+def _fastq_gpu_evidence(path,config):
+    """Check the cleaner's evidence on both fresh and resumed stages."""
+    data=json.loads(path.read_text())
+    for key in ('gpu_pairs','kernel_launches','device_workspace_bytes','pairs_input',
+                'pairs_written','input_reads','output_reads','threads'):
+        if type(data.get(key)) is not int or data[key]<0:
+            raise RuntimeError('Missing or invalid CUDA FASTQ counter: '+key)
+    if (data.get('backend')!='native_cuda_fastq' or data.get('gpu_uuid')!=config['gpu_uuid']
+            or data.get('source_sha256')!=config['source_sha256']['_preprocessing_fastq_cuda.cu']
+            or data.get('input_gzip_crc_verified') is not True
+            or data['threads']!=config['fastq_cuda_threads']
+            or not 0<data['device_workspace_bytes']<=config['fastq_cuda_memory_mib']*2**20
+            or not 0<data['kernel_launches']<=data['gpu_pairs']
+            or data['gpu_pairs']!=data['pairs_input'] or data['pairs_written']>data['pairs_input']
+            or data['input_reads']!=2*data['pairs_input'] or data['output_reads']!=2*data['pairs_written']):
+        raise RuntimeError('CUDA FASTQ results do not match the assigned GPU, inputs or budget')
+    return data
+
+
 def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output_dir, *,
                              sample_id, conda_prefix=None, cpu_threads=None, cpu_affinity=None,
-                             fastp_threads=1,
+                             fastp_threads=1, fastq_backend='auto',
                              host_memory_limit_gib=None, host_memory_reserve_gib=4,
                              aligner='bwa', aligner_executable=None, index_prefix=None,
-                             pairhmm_backend='cpu', gpu_uuid=None, gpu_memory_limit_gib=2, gpu_build_dir=None,
+                             pairhmm_backend='auto', gpu_uuid=None, gpu_memory_limit_gib=2, gpu_build_dir=None,
+                             cuda_toolkit_prefix=None, plink_backend='auto',
+                             native_cuda_dir=None, alignment_min_batch=0, known_sites_index=None,
+                             hc_cuda_dir=None, hc_cuda_mask=15, hc_replay=False,
+                             alignment_mode='extension', seed_retry=False,
                              intervals=None, qc_mode='shared', bqsr_input='cram',
                              qc_exit_fix=True, runtime_build_dir=None,
                              bqsr_mode='auto', bqsr_workers=None, bqsr_build_dir=None,
+                             bqsr_bam_readers=None, stream_recalibration=False,
+                             parallel_markdup=False, sort_memory_gib=None, alignment_shards=1,
                              haplotypecaller_workers=None, haplotypecaller_guard_assets=None,
                              haplotypecaller_guard_build_dir=None,
                              gatk_source_patch_assets=None, fastp_source_patch_assets=None,
@@ -498,7 +538,41 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
     Defaults cover the complete reference for calling and autosomes for PLINK.
     ``intervals`` restricts calling and coverage QC to the selected intervals.
     All paths and command logs remain private.
-    CUDA replaces PairHMM only; no GPU speedup is assumed or silently reported.
+    A prebuilt native_cuda_dir enables CUDA seed extension, BQSR histograms,
+    quality application and assembly Smith-Waterman on that same GPU. This
+    requires BWA, parallel BQSR and CUDA PairHMM. alignment_min_batch=0 keeps
+    supported extensions on CUDA even at the end of a batch.
+    alignment_mode='seed' offloads FM-index seed search and sampled hits,
+    leaving extension on the CPU. 'seed_extension' offloads both stages.
+    'seed_bulk' schedules the highest-ranked seed per chain on the GPU.
+    Further dependent seeds and band retries retain the CPU implementation.
+    seed_retry retries complex reads on the GPU before exact CPU fallback.
+    bqsr_input='bam' trains directly on the BWA/markdup BAM and projects
+    auxiliary tags at quality application. It requires the matching BWA index.
+    hc_cuda_dir enables a separately built, version-locked caller overlay.
+    hc_cuda_mask selects activity (1), graph (2), paths (4), genotype (8)
+    or any sum (15 for all). Requires CUDA PairHMM and reserves 128 MiB
+    per selected stage. Small or unsupported inputs use the exact CPU path.
+    Whole-reference CUDA mode accepts 2..48 haplotypecaller_workers.
+    hc_replay=True requires that multi-worker path and verifies every
+    positional sampling draw before the GVCF merge. The default keeps
+    sampling-sensitive contigs together.
+    With bqsr_input='bam', bqsr_bam_readers selects up to 64 independent
+    physical BAM readers with one GPU and a known-sites index.
+    stream_recalibration writes the BAI inline, parallel_markdup preserves
+    the single-read-group Sambamba 0.7.1 decisions in native C++.
+    alignment_shards=2 or 3 splits whole -K batches in 'seed' or 'seed_bulk' mode.
+    sort_memory_gib is shared across all active sorting threads.
+    A supplied GPU UUID selects CUDA PairHMM by default. Both ``fastq_backend``
+    and ``plink_backend`` default to the selected PairHMM backend. Supplying
+    fastp source assets selects CPU cleaning in auto mode. Set any backend
+    to 'cpu' for its original comparison or 'cuda' to require that one GPU.
+    CPU cleaning uses ``fastp_threads`` and writes fastp JSON and HTML. CUDA
+    cleaning checks gzip integrity during the paired read pass, uses up to
+    64 assigned CPUs and 512 MiB of the device budget, and writes its own
+    counts to ``files/cuda_fastq.json``. The CUDA input format is four-line
+    paired FASTQ, uppercase ACGTN, Phred+33 and 1..4096 bases per read.
+    Original tools retain operations outside the selected native paths.
     Optional ``gatk_source_patch_assets`` uses a separately committed original
     GATK 4.2.0.0 source overlay only for BQSR training, with a same-JVM class audit.
     None retains the existing original/parallel adapter selection.
@@ -509,8 +583,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
     concurrently, each on a separate subset of the assigned CPUs.
     """
     started=time.monotonic()
-    if haplotypecaller_workers is not None and (type(haplotypecaller_workers) is not int or not 1<=haplotypecaller_workers<=3):
-        raise ValueError('haplotypecaller_workers must be None or an integer of 1..3')
+    if haplotypecaller_workers is not None and (type(haplotypecaller_workers) is not int or not 1<=haplotypecaller_workers<=48):
+        raise ValueError('haplotypecaller_workers must be None or 1..48 (CPU 1..3)')
     if type(qc_exit_fix) is not bool:
         raise ValueError('qc_exit_fix must be a boolean')
     if bqsr_mode not in ('auto','original','parallel'):
@@ -521,7 +595,66 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         raise ValueError('sample_id must be a nonzero whitespace-free identifier')
     if not isinstance(known_sites,(list,tuple)) or len(known_sites)!=3:
         raise ValueError('Supply exactly three explicit known-site VCF paths')
-    if aligner not in ('bwa','bwa-mem2') or pairhmm_backend not in ('cpu','cuda') or qc_mode not in ('shared','separate') or bqsr_input!='cram':
+    if pairhmm_backend=='auto':
+        pairhmm_backend='cuda' if gpu_uuid is not None else 'cpu'
+    if fastq_backend=='auto':
+        fastq_backend='cpu' if fastp_source_patch_assets is not None else pairhmm_backend
+    if fastq_backend not in ('cpu','cuda'):
+        raise ValueError('fastq_backend must be auto, cpu or cuda')
+    if fastq_backend=='cuda' and fastp_source_patch_assets is not None:
+        raise ValueError('fastp_source_patch_assets requires CPU FASTQ cleaning')
+    if plink_backend=='auto':
+        plink_backend=pairhmm_backend
+    if plink_backend not in ('cpu','cuda'):
+        raise ValueError("plink_backend must be auto, cpu or cuda")
+    if type(alignment_min_batch) is not int or not 0<=alignment_min_batch<=256:
+        raise ValueError('alignment_min_batch must be an integer in [0,256]')
+    if type(hc_cuda_mask) is not int or not 1<=hc_cuda_mask<=15:
+        raise ValueError('hc_cuda_mask must be a bit mask in 1..15')
+    if hc_cuda_dir is not None:
+        if pairhmm_backend!='cuda':
+            raise ValueError('hc_cuda_dir requires CUDA PairHMM and one GPU')
+        hc_cuda_dir=Path(hc_cuda_dir).resolve(strict=True)
+    elif hc_cuda_mask!=15:
+        raise ValueError('hc_cuda_mask requires hc_cuda_dir')
+    if alignment_mode not in ('extension','seed','seed_extension','seed_bulk'):
+        raise ValueError('alignment_mode must be extension, seed, seed_extension or seed_bulk')
+    if type(seed_retry) is not bool or (seed_retry and alignment_mode=='extension'):
+        raise ValueError('seed_retry requires CUDA seed search')
+    if alignment_mode in ('seed','seed_bulk') and alignment_min_batch:
+        raise ValueError('alignment_min_batch is only for extension or seed_extension')
+    if alignment_mode!='extension' and native_cuda_dir is None:
+        raise ValueError('CUDA seed search requires native_cuda_dir')
+    if alignment_min_batch and native_cuda_dir is None:
+        raise ValueError('alignment_min_batch requires native_cuda_dir')
+    if known_sites_index is not None:
+        if native_cuda_dir is None:raise ValueError('known_sites_index requires native_cuda_dir')
+        known_sites_index=Path(known_sites_index).resolve(strict=True)
+    if native_cuda_dir is not None:
+        if (aligner!='bwa' or aligner_executable is not None or bwa_source_patch_assets is not None
+                or pairhmm_backend!='cuda' or bqsr_mode=='original' or gatk_source_patch_assets is not None):
+            raise ValueError('Native CUDA requires BWA, parallel BQSR and CUDA PairHMM without competing source overlays')
+        native_cuda_dir=Path(native_cuda_dir).resolve(strict=True)
+    use_cuda='cuda' in (fastq_backend,pairhmm_backend,plink_backend)
+    if use_cuda and (not isinstance(gpu_uuid,str) or not re.fullmatch(
+            r'GPU-[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}',gpu_uuid)):
+        raise ValueError('Supply one assigned full GPU UUID for CUDA')
+    if use_cuda:
+        gpu_uuid='GPU-'+gpu_uuid[4:].lower()
+        if (type(gpu_memory_limit_gib) not in (float,int)
+                or not 0<gpu_memory_limit_gib<=18):
+            raise ValueError('CUDA requires a device workspace budget in (0, 18] GiB')
+    hc_reserve=0
+    if hc_cuda_dir is not None:
+        from ._preprocessing_hc_cuda import build as hc_ext
+        hc_reserve=hc_ext.LIMIT*hc_cuda_mask.bit_count()
+        if int(gpu_memory_limit_gib*2**30)<hc_reserve+(19*2**20 if native_cuda_dir else 0)+(64<<20):
+            raise ValueError('Insufficient GPU budget for HC components and PairHMM')
+    if native_cuda_dir is not None and gpu_memory_limit_gib<0.25:
+        raise ValueError('CUDA training and alignment require at least 0.25 GiB workspace')
+    if fastq_backend=='cuda' and gpu_memory_limit_gib<8/1024:
+        raise ValueError('CUDA FASTQ cleaning requires at least 8 MiB of device workspace')
+    if aligner not in ('bwa','bwa-mem2') or pairhmm_backend not in ('cpu','cuda') or qc_mode not in ('shared','separate') or bqsr_input not in ('cram','bam') or (bqsr_input=='bam' and native_cuda_dir is None):
         raise ValueError('Unsupported aligner, PairHMM, QC or BQSR mode')
     if bwa_source_patch_assets is not None and aligner!='bwa':
         raise ValueError('BWA source assets require aligner=bwa')
@@ -530,11 +663,31 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         raise ValueError('Use intervals=None for whole-reference calling or supply at least one interval')
     if any(not isinstance(x,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+:[1-9][0-9]*-[1-9][0-9]*',x) for x in selected_intervals):
         raise ValueError('intervals must contain explicit contig:start-end strings')
+    direct=bqsr_input=='bam'
+    if type(hc_replay) is not bool or (hc_replay and (intervals is not None or
+            pairhmm_backend!='cuda' or (haplotypecaller_workers or 1)<2)):
+        raise ValueError('hc_replay requires full-reference CUDA HC with 2..48 JVMs')
+    if type(alignment_shards) is not int or not 1<=alignment_shards<=3:
+        raise ValueError('Use 1, 2 or 3 alignment_shards')
+    if alignment_shards>1 and (not direct or alignment_mode not in ('seed','seed_bulk') or not sort_memory_gib or fastq_backend!='cuda'):
+        raise ValueError('Split BWA requires seed or seed_bulk mode, CUDA cleaning, direct BAM and sort_memory_gib')
+    if type(parallel_markdup) is not bool or (parallel_markdup and not direct):
+        raise ValueError('parallel_markdup requires the native direct BAM path')
+    if sort_memory_gib is not None and (not direct or type(sort_memory_gib) is not int or not 1<=sort_memory_gib<=256):
+        raise ValueError('sort_memory_gib expects the direct BAM path and an integer in 1..256')
+    if pairhmm_backend=='cpu' and (haplotypecaller_workers or 1)>3:raise ValueError('CPU HC supports 1..3 JVMs')
+    if type(stream_recalibration) is not bool or (stream_recalibration and not direct):
+        raise ValueError('stream_recalibration requires native direct BAM input')
+    if bqsr_bam_readers is not None:
+        if (type(bqsr_bam_readers) is not int or not 1<=bqsr_bam_readers<=64 or not direct
+                or known_sites_index is None or bqsr_workers is not None):
+            raise ValueError('Use 1..64 bqsr_bam_readers with direct BAM, a known-sites index and no bqsr_workers')
     root=Path(output_dir).resolve()
     prefix=Path(conda_prefix or os.environ.get('CONDA_PREFIX','')).resolve()
     reference=Path(reference_fasta).resolve(strict=True)
     idx=Path(index_prefix).resolve() if index_prefix else reference
-    protected=[Path(read1),Path(read2),reference,Path(str(reference)+'.fai'),reference.with_suffix('.dict'),
+    toolkit=Path(cuda_toolkit_prefix).resolve(strict=True) if cuda_toolkit_prefix else prefix
+    protected=[toolkit,Path(read1),Path(read2),reference,Path(str(reference)+'.fai'),reference.with_suffix('.dict'),
                *map(Path,known_sites),*[Path(str(path)+'.tbi') for path in known_sites],
                prefix,Path(__file__).parent,
                *[prefix/'bin'/name for name in ('fastp','bwa','samtools','sambamba','gatk','bcftools','plink2','java','javac','jar','python','gzip')],
@@ -542,6 +695,9 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                  (('.amb','.ann','.bwt','.pac','.sa') if aligner=='bwa' else ('.0123','.amb','.ann','.bwt.2bit.64','.pac'))],
                Path(str(reference)+'.alt'),Path(str(idx)+'.alt')]
     protected += list((prefix/'share').glob('*/gatk-package-4.2.0.0-local.jar'))
+    if native_cuda_dir is not None:protected.append(native_cuda_dir)
+    if hc_cuda_dir is not None:protected.append(hc_cuda_dir)
+    if known_sites_index is not None:protected.append(known_sites_index)
     if aligner_executable is not None:
         executable=Path(aligner_executable).resolve(strict=True)
         protected.append(executable)
@@ -563,9 +719,11 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         lock.close();raise RuntimeError('Another controller owns this output directory') from None
     try:
         prefix=Path(conda_prefix or os.environ.get('CONDA_PREFIX','')).resolve()
-        tools=('bwa','samtools','sambamba','gatk','bcftools','plink2','java','gzip')
+        tools=('bwa','samtools','sambamba','gatk','bcftools','plink2','java')
         if bwa_source_patch_assets is not None:tools=tuple(name for name in tools if name!='bwa')
-        if fastp_source_patch_assets is None:tools=('fastp',*tools)
+        if fastq_backend=='cpu':
+            tools=(*tools,'gzip')
+            if fastp_source_patch_assets is None:tools=('fastp',*tools)
         if cpu_threads is not None and (type(cpu_threads) is not int or cpu_threads<2):
             raise ValueError('cpu_threads must be an integer of at least two')
         if any(not (prefix/'bin'/name).is_file() for name in tools):
@@ -579,14 +737,21 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             raise ValueError('At least two actually available CPU cores are required')
         cpus=sorted(set(cpus))[:threads]
         selected_bqsr_mode=('parallel' if threads>=4 else 'original') if bqsr_mode=='auto' else bqsr_mode
+        if native_cuda_dir is not None and (not 4<=threads<=256 or selected_bqsr_mode!='parallel'):
+            raise ValueError('Native CUDA training requires parallel BQSR and 4 to 256 CPUs')
         training_workers=(bqsr_workers or min(16,max(1,threads-2))) if selected_bqsr_mode=='parallel' else None
         if bqsr_workers is not None and selected_bqsr_mode!='parallel':
             raise ValueError('bqsr_workers requires the parallel BQSR mode')
         if training_workers is not None and training_workers>max(1,threads-2):
             raise ValueError('BQSR workers must leave the producer and writer within the CPU budget')
-        cleaning_threads=min(6,threads) if fastp_threads is None else fastp_threads
-        if type(cleaning_threads) is not int or not 1<=cleaning_threads<=min(16,threads):
-            raise ValueError('fastp_threads must be 1..min(16, CPU budget); None explicitly enables parallel cleaning')
+        if bqsr_bam_readers is not None and bqsr_bam_readers>threads:
+            raise ValueError('Parallel BAM readers exceed the CPU limit')
+        if stream_recalibration and threads<8:raise ValueError('Streamed recalibration needs at least 8 CPUs')
+        cleaning_threads=None
+        if fastq_backend=='cpu':
+            cleaning_threads=min(6,threads) if fastp_threads is None else fastp_threads
+            if type(cleaning_threads) is not int or not 1<=cleaning_threads<=min(16,threads):
+                raise ValueError('fastp_threads must be 1..min(16, CPU budget); None explicitly enables parallel cleaning')
         os.sched_setaffinity(0,set(cpus))
         budget=host_memory_limit_gib
         if budget is None:
@@ -648,6 +813,28 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if len(jars)!=1:raise ValueError('The tested GATK 4.2.0.0 local jar is required')
         binaries['gatk_jar']=bound(jars[0])
         source_files=[Path(__file__),Path(__file__).with_name('_preprocessing_io.py'),Path(__file__).with_name('phewas_resources.py'),Path(__file__).with_name('_preprocessing_hc_parallel.py')]
+        if fastq_backend=='cuda':
+            from ._preprocessing_fastq_cuda import _executable
+            fastq_script=Path(__file__).with_name('_preprocessing_fastq_cuda.py')
+            source_files.extend((fastq_script,fastq_script.with_suffix('.cu')))
+            binaries['fastq_python']=bound(sys.executable)
+            binaries['fastq_nvcc']=bound(toolkit/'bin/nvcc')
+            # Bind the same cached executable used by the standalone stage.
+            # Compilation occurs before the plan commit and reads no samples.
+            build_env=_tool_environment(prefix)
+            build_env['CUDA_VISIBLE_DEVICES']=gpu_uuid
+            build_env['PATH']=f"{toolkit}/bin:{toolkit}/nvvm/bin:"+build_env['PATH']
+            build_env['LD_LIBRARY_PATH']=f"{toolkit}/lib:{toolkit}/lib64:"+build_env['LD_LIBRARY_PATH']
+            cleaner,codec=_executable(toolkit,build_env)
+            binaries['fastq_cleaner']=bound(cleaner)
+            for library in ('libz.so','libcudart.so','libdeflate.so'):
+                if library=='libdeflate.so' and codec!='libdeflate':continue
+                for folder in (toolkit/'lib',toolkit/'lib64',prefix/'lib'):
+                    if (folder/library).is_file():
+                        binaries['fastq_'+library]=bound(folder/library)
+                        break
+        if plink_backend=='cuda':
+            source_files.append(Path(__file__).with_name('_preprocessing_vcf_cuda.py'))
         if bwa_assets is not None:
             binaries['bwa']=bound(align)
             binaries['bwa_build_receipt']=bound(bwa_assets['buildReceipt'])
@@ -735,9 +922,17 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             run_haplotypecaller, select_workers)
         stage_api=Api37.checked(sys.modules[__name__],hc_io)
         qc_budget=budget_plan(cpus,budget,4,2) if qc_mode=='shared' and threads>=4 and budget>=13 else None
+        # The two QC programs and genotyping use different files and independent CPUs.
+        if pairhmm_backend=='cuda' and qc_mode=='shared' and threads>=6 and budget>=25:
+            qc_budget=budget_plan(cpus,budget,4,3,nonheap_gib=4)
         hc_heap=min(8,max(4,int(budget/3)))
         hc_capacity=None;hc_fallback_reason=None;hc_guard_assets=None
-        if pairhmm_backend!='cpu' or intervals is not None:
+        from ._preprocessing_hc_multi import plan as plan_cuda_hc, run_multi
+        source_files.append(Path(__file__).with_name('_preprocessing_hc_multi.py'))
+        if pairhmm_backend=='cuda' and intervals is None and (haplotypecaller_workers or 1)>1:
+            hc_capacity=plan_cuda_hc(cpus,budget,int(gpu_memory_limit_gib*2**30),haplotypecaller_workers,
+                                    sw=native_cuda_dir is not None,hc_mask=hc_cuda_mask if hc_cuda_dir else 0,replay=hc_replay)
+        elif pairhmm_backend!='cpu' or intervals is not None:
             hc_fallback_reason='unsupported HC scope: retain original interval/CUDA command'
         else:
             try:
@@ -747,6 +942,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if hc_capacity is not None:
             missing=[name for name in ('bgzip','tabix','javac','jar') if not (prefix/'bin'/name).is_file() or not os.access(prefix/'bin'/name,os.X_OK)]
             if missing:
+                if hc_replay:raise ValueError('Missing mandatory replay tools: '+','.join(missing))
                 hc_fallback_reason='optional original HC parallel build/index tools unavailable: '+','.join(missing)
                 hc_capacity=None
         if hc_capacity is not None:
@@ -770,6 +966,14 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             for name in ('bgzip','tabix'):binaries[name]=bound(prefix/'bin'/name)
             hc_sources=json.loads(hc_manifest.read_text())
             source_files += [hc_helper,hc_manifest,*[hc_package/path for path in hc_sources['files']]]
+            source_files.append(Path(__file__).with_name('_preprocessing_hc_merge.py'))
+            if hc_replay:
+                source_files.extend([hc_package/'replay.py',
+                                     Path(__file__).with_name('_preprocessing_hc_merge.c'),
+                                     Path(__file__).with_name('_preprocessing_hc_stream.py'),
+                                     Path(__file__).with_name('_preprocessing_hc_index.py'),
+                                     Path(sys.executable).resolve()])
+                binaries['hc_index_library']=bound(prefix/'lib/libhts.so')
         qc_assets=None
         if qc_exit_fix:
             from ._preprocessing_runtime import build_preprocessing_runtime, qc_argv
@@ -805,7 +1009,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             build=Path(gpu_build_dir).resolve() if gpu_build_dir else root/'gpu_build'
             asset_file=build/'assets.private.json'
             if resume and not asset_file.is_file():raise ValueError('Resume requires the original bound GPU build')
-            gpu_assets=json.loads(asset_file.read_text()) if asset_file.exists() else build_preprocessing_gpu(str(prefix),str(build),cpu_affinity=cpus[:4],gpu_selftest_uuid=gpu_uuid)
+            gpu_assets=json.loads(asset_file.read_text()) if asset_file.exists() else build_preprocessing_gpu(str(prefix),str(build),cpu_affinity=cpus[:4],gpu_selftest_uuid=gpu_uuid,cuda_toolkit_prefix=toolkit)
             build_receipt=build/'build_receipt.private.json'
             if not build_receipt.is_file():raise ValueError('GPU assets have no completed build receipt')
             built=json.loads(build_receipt.read_text())
@@ -814,6 +1018,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                     or built.get('status')!=gpu_assets.get('status') or built.get('artifacts')!=gpu_assets
                     or gpu_assets.get('source_manifest_sha256')!=digest(manifest)):
                 raise ValueError('GPU build is incomplete or bound to different packaged sources')
+            if gpu_assets.get('cudaToolkitPrefix',gpu_assets['condaPrefix'])!=str(toolkit):
+                raise ValueError('GPU build belongs to another CUDA toolchain')
             binaries['gpu_build_receipt']=bound(build_receipt)
             binaries['gpu_asset_record']=bound(asset_file)
             if gpu_assets['condaPrefix']!=str(prefix):raise ValueError('GPU assets must use the same Conda prefix')
@@ -821,10 +1027,64 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 if digest(gpu_assets[key])!=expected:raise ValueError('GPU build artifact SHA changed')
                 binaries['gpu_'+key]=bound(gpu_assets[key])
             source_files += [Path(__file__).with_name('build_preprocessing_gpu.py'),Path(__file__).with_name('_preprocessing_gpu')/'source_manifest.json',Path(__file__).with_name('_preprocessing_gpu')/'evidence.py']
+        native=None
+        native_work={}
+        hc_assets=None
+        if hc_cuda_dir is not None:
+            hc_assets=hc_ext.verify(hc_cuda_dir,prefix,toolkit,jars[0])
+            source_files.extend(hc_ext.source_files())
+            binaries['hc_cuda_manifest']=bound(hc_cuda_dir/'assets.json')
+            for i,relative in enumerate(sorted(hc_assets['sha256'])):
+                path=hc_cuda_dir/relative
+                info=bound(path)
+                if info['sha256']!=hc_assets['sha256'][relative]:
+                    raise RuntimeError('HC component changed during validation')
+                binaries['hc_cuda_artifact_'+str(i)]=info
+        if native_cuda_dir is not None:
+            from .build_preprocessing_native import Native
+            native=Native(native_cuda_dir,prefix,toolkit,jars[0],_tool_environment(prefix),gpu_uuid,
+                          int(gpu_memory_limit_gib*2**30),bqsr_bam_readers or training_workers,alignment_min_batch,
+                          alignment_mode,seed_retry,Path(str(idx)+'.amb') if direct else None)
+            binaries.update(native.binaries)
+            binaries['aligner']=bound(native.align)
+            source_files.extend(native.sources)
+            if known_sites_index is not None:
+                from . import _preprocessing_known_intervals as known_index
+                checked=known_index.validate(known_sites_index,sites)
+                source_files.append(Path(known_index.__file__))
+                binaries['known_intervals']=bound(checked[0])
+                for path in checked[1:]:inputs[str(path)]=identity(path)
+        if alignment_shards>1:
+            from . import _preprocessing_multi_bwa as mb
+            shard_plan=mb.plan(alignment_shards,threads,sort_memory_gib,int(gpu_memory_limit_gib*2**30))
+            align_overhead=18*alignment_shards+8
+            if sort_memory_gib+align_overhead>budget:raise ValueError('Insufficient host memory for BWA jobs and sort')
+            splitter=mb.build_splitter(prefix,root/'bwa_split_build')
+            source_files.append(Path(mb.__file__))
+            merger=mb.build_splitter(prefix,root/'bwa_split_build',merge=True)
+            binaries['bwa_splitter']=bound(splitter)
+            binaries['bwa_merger']=bound(merger)
+            binaries['bwa_deflate']=bound(prefix/'lib/libdeflate.so')
+        if parallel_markdup:
+            from . import _preprocessing_parallel_sort as md
+            md_path=Path(md.__file__)
+            source_files.extend([md_path,md_path.with_suffix('.cpp')])
+            md_build=root/'markdup_build'
+            md_binary=md.build_markdup(prefix,md_build)
+            binaries['parallel_markdup']=bound(md_binary)
+            binaries['markdup_deflate']=bound(prefix/'lib/libdeflate.so')
+            if budget<24:raise ValueError('Parallel markdup needs at least 24 GiB of host memory')
         config=dict(schema=2,sample_id=sample_id,inputs=inputs,tools=binaries,
+            native_cuda_dir=str(native_cuda_dir) if native else None,alignment_min_batch=alignment_min_batch,
+            alignment_mode=alignment_mode,seed_retry=seed_retry,
+            known_sites_index=str(known_sites_index) if known_sites_index else None,
             source_sha256={p.relative_to(Path(__file__).parent).as_posix():digest(p) for p in source_files},cpu_affinity=cpus,fastp_threads=cleaning_threads,
+            fastq_backend=fastq_backend,fastq_cuda_threads=min(64,threads) if fastq_backend=='cuda' else None,
+            fastq_cuda_memory_mib=min(512,int(gpu_memory_limit_gib*1024)) if fastq_backend=='cuda' else None,
             host_memory_limit_gib=budget,host_memory_reserve_gib=host_memory_reserve_gib,
             aligner=aligner,index_prefix=str(idx),pairhmm_backend=pairhmm_backend,
+            plink_backend=plink_backend,cuda_toolkit_prefix=str(toolkit) if use_cuda else None,
+            concurrent_genotyping=bool(qc_budget and qc_budget['workers']==3),
             gpu_uuid=gpu_uuid,gpu_memory_limit_gib=gpu_memory_limit_gib,
             gpu_build_dir=str(Path(gpu_build_dir).resolve()) if gpu_build_dir else None,
             intervals=selected_intervals,qc_mode=qc_mode,bqsr_input=bqsr_input,
@@ -847,6 +1107,20 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if fastp_assets is not None:config['fastp_source_patch_assets']=fastp_assets
         if bwa_assets is not None:config['bwa_source_patch_assets']=bwa_assets
         if reference_assets is not None:config['reference_validation_assets']=reference_assets
+        if bqsr_bam_readers is not None:
+            if budget<22:raise ValueError('Parallel BAM training needs at least 22 GiB host memory')
+            config.update(bqsr_bam_readers=bqsr_bam_readers,bqsr_workers=bqsr_bam_readers)
+        if hc_replay:
+            if hc_capacity is None or not hc_capacity['replay']:raise RuntimeError('Requested HC replay is unavailable')
+            config.update(hc_replay=True)
+        if stream_recalibration:config.update(stream_recalibration=True)
+        if sort_memory_gib is not None:
+            if sort_memory_gib+20>budget:raise ValueError('Leave 20 GiB for BWA and sort overhead')
+            config.update(sort_memory_gib=sort_memory_gib)
+        if parallel_markdup:config.update(parallel_markdup=True)
+        if alignment_shards>1:config.update(alignment_shards=alignment_shards,alignment_plan=shard_plan)
+        if hc_assets is not None:
+            config.update(hc_cuda_dir=str(hc_cuda_dir),hc_cuda_mask=hc_cuda_mask,hc_cuda_reserved_bytes=hc_reserve)
         run=_Runner(root,prefix,config,resume)
         run.env['GATK_LOCAL_JAR']=str(jars[0])
         run.env['CUDA_VISIBLE_DEVICES']=''
@@ -886,28 +1160,86 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             raise ValueError('FASTA sequence content differs from the input dictionary')
         fai=[tuple(line.split('\t')[:2]) for line in Path(str(reference)+'.fai').read_text().splitlines()]
         if fai != [row[:2] for row in sequences(dictionary)]:raise ValueError('FAI differs from actual reference sequences')
-        run.stage('raw_gzip_integrity',
-            [[run.tool('gzip'),'-t','--',path] for path in reads],[],
-            dict(cpu_sets=[[cpu] for cpu in cpus[:2]],prospective_total_gib=1))
-        fastp_command=[run.tool('fastp'),'-i',reads[0],'-I',reads[1],'-o',str(clean1),'-O',str(clean2),'-j',str(files/'fastp.json'),'-h',str(files/'fastp.html'),'-w',str(cleaning_threads)]
-        if fastp_assets is not None:
-            from .build_preprocessing_fastp import fastp_argv
-            fastp_command=fastp_argv(fastp_assets,read1=reads[0],read2=reads[1],
-                output1=clean1,output2=clean2,json_report=files/'fastp.json',html_report=files/'fastp.html',
-                runtime_env=run.env,workers=cleaning_threads)
-        run.stage('fastp',[fastp_command],
-                  [clean1,clean2,files/'fastp.json',files/'fastp.html'],2)
+        fastq_evidence=None
+        if fastq_backend=='cuda':
+            report=files/'cuda_fastq.json'
+            clean_command=[sys.executable,'-B',str(fastq_script),'--prefix',str(toolkit),
+                           '--read1',reads[0],'--read2',reads[1],'--out1',str(clean1),'--out2',str(clean2),
+                           '--report',str(report),'--gpu-uuid',gpu_uuid,
+                           '--threads',str(config['fastq_cuda_threads']),
+                           '--memory-mib',str(config['fastq_cuda_memory_mib'])]
+            run.stage('cuda_fastq',[clean_command],[clean1,clean2,report],8 if threads>24 else 4)
+            fastq_evidence=_fastq_gpu_evidence(report,config)
+        else:
+            run.stage('raw_gzip_integrity',
+                [[run.tool('gzip'),'-t','--',path] for path in reads],[],
+                dict(cpu_sets=[[cpu] for cpu in cpus[:2]],prospective_total_gib=1))
+            fastp_command=[run.tool('fastp'),'-i',reads[0],'-I',reads[1],'-o',str(clean1),'-O',str(clean2),'-j',str(files/'fastp.json'),'-h',str(files/'fastp.html'),'-w',str(cleaning_threads)]
+            if fastp_assets is not None:
+                from .build_preprocessing_fastp import fastp_argv
+                fastp_command=fastp_argv(fastp_assets,read1=reads[0],read2=reads[1],
+                    output1=clean1,output2=clean2,json_report=files/'fastp.json',html_report=files/'fastp.html',
+                    runtime_env=run.env,workers=cleaning_threads)
+            run.stage('fastp',[fastp_command],
+                      [clean1,clean2,files/'fastp.json',files/'fastp.html'],2)
         import shlex
         sorted_bam,marked,cram,recal,table=[files/name for name in ('sorted.bam','marked.bam','marked.cram','recalibrated.bam','recal.table')]
         rg='@RG\\tID:'+sample_id+'\\tSM:'+sample_id+'\\tLB:'+sample_id+'\\tPL:ILLUMINA'
-        mapping=[str(align),'mem','-K','10000000','-M','-Y','-t',str(max(1,threads-1)),'-R',rg,str(idx),str(clean1),str(clean2)]
+        sort_threads=min(7,max(1,threads//8)) if native and budget>=24 else 1
+        if sort_memory_gib is not None:
+            sort_threads=min(16,max(1,threads//6))
+        sort_mib=1024 if sort_memory_gib is None else (1024*sort_memory_gib//sort_threads)
+        mapping=[str(align),'mem','-K','10000000','-M','-Y','-t',str(max(1,threads-sort_threads)),'-R',rg,str(idx),str(clean1),str(clean2)]
         if bwa_assets is not None:validate_bwa_assets(bwa_assets,runtime_env=run.env)
+        mapping_outputs=[sorted_bam,Path(str(sorted_bam)+'.bai')]
+        if native:
+            extension_report=root/'extension.private.jsonl'
+            mapping=native.mapping(mapping,extension_report)
+            mapping_outputs.append(extension_report)
         # samtools 1.10 derives spill names from -o unless -T is explicit.
         # The indexed-output separator must never enter a temporary BAM name.
-        sorting=[run.tool('samtools'),'sort','-@','1','-m','512M','-T',str(root/'tmp'/'sort'),'-O','BAM','--write-index','--reference',str(reference),'-o',str(sorted_bam)+'##idx##'+str(sorted_bam)+'.bai','-']
-        run.stage('mapping_sort_index',[['/bin/bash','-c','set -o pipefail\n'+shlex.join(mapping)+' | '+shlex.join(sorting)]],[sorted_bam,Path(str(sorted_bam)+'.bai')],32 if aligner=='bwa-mem2' else 8)
-        run.stage('markdup',[[run.tool('sambamba'),'markdup','-t',str(threads),'--sort-buffer-size=6144','--tmpdir='+str(root/'tmp'),str(sorted_bam),str(marked)]],[marked],4)
-        run.stage('cram',[[run.tool('samtools'),'view','-@',str(max(0,threads-1)),'-h','-O','CRAM','--write-index','--no-PG','--reference',str(reference),'-o',str(cram)+'##idx##'+str(cram)+'.crai',str(marked)]],[cram,Path(str(cram)+'.crai')],2)
+        sorting=[run.tool('samtools'),'sort','-@',str(sort_threads),
+                 *(['-l','1','-m',str(sort_mib)+'M'] if sort_threads>1 or sort_memory_gib is not None else ['-m','512M']),'-T',str(root/'tmp'/'sort'),'-O','BAM','--write-index','--reference',str(reference),'-o',str(sorted_bam)+'##idx##'+str(sorted_bam)+'.bai','-']
+        if alignment_shards>1:
+            shard_report=root/'alignment_shards.private.json'
+            split_cmd=mb.argv(mapping,sorting,splitter=splitter,merger=merger,report=extension_report,
+                              metrics=shard_report,pairs=fastq_evidence['pairs_written'],
+                              shards=alignment_shards,threads=threads,memory_gib=sort_memory_gib,
+                              device_bytes=int(gpu_memory_limit_gib*2**30),temp=root/'tmp')
+            run.stage('mapping_sort_index',[split_cmd],mapping_outputs+[shard_report],sort_memory_gib+align_overhead)
+            split_stats=json.loads(shard_report.read_text())
+            mb.check_ranges(split_stats,fastq_evidence['pairs_written'],alignment_shards)
+            if (split_stats['plan']!=shard_plan or not
+                    0<split_stats['aggregate_device_workspace_bound']<=gpu_memory_limit_gib*2**30):
+                raise RuntimeError('Unexpected alignment GPU workspace or plan')
+            native_work['alignment_shards']=split_stats
+        else:
+            run.stage('mapping_sort_index',[['/bin/bash','-c','set -o pipefail\n'+shlex.join(mapping)+' | '+shlex.join(sorting)]],mapping_outputs,32 if aligner=='bwa-mem2' else (20+sort_memory_gib if sort_memory_gib is not None else (16 if sort_threads>1 else 8)))
+        if native:
+            native_work['extension']=native.mapping_stats(extension_report)
+            if fastq_evidence and native_work['extension']['input_tasks']!=fastq_evidence['pairs_written']:
+                raise RuntimeError('Alignment and FASTQ pair counts disagree')
+        if parallel_markdup:
+            mark_report=root/'markdup.private.json'
+            memory=min(256,int(budget)-2)
+            command=md.markdup_argv(prefix=prefix,input_bam=sorted_bam,output_bam=marked,
+                                    report=mark_report,threads=threads,memory_gib=memory,build_dir=md_build)
+            run.stage('markdup',[command],[marked,Path(str(marked)+'.bai'),mark_report],memory)
+            r=json.loads(mark_report.read_text())
+            if (r.get('executable_sha256')!=binaries['parallel_markdup']['sha256']
+                    or r.get('source_sha256')!=digest(md_path.with_suffix('.cpp'))
+                    or r.get('total_records')!=r.get('index_verified_records') or not r['total_records']
+                    or r['duplicates']>r['mapped_primary']):
+                raise RuntimeError('Parallel markdup binding or index check failed')
+            native_work['markdup']=r
+        else:
+            mark_threads=min(threads,16) if direct else threads
+            mark=[run.tool('sambamba'),'markdup','-t',str(mark_threads)]
+            if direct:mark.extend(['-l','1'])
+            mark.extend(['--sort-buffer-size=6144','--tmpdir='+str(root/'tmp'),str(sorted_bam),str(marked)])
+            run.stage('markdup',[mark],[marked,Path(str(marked)+'.bai')] if direct else [marked],4)
+        if not direct:
+            run.stage('cram',[[run.tool('samtools'),'view','-@',str(max(0,threads-1)),'-h','-O','CRAM','--write-index','--no-PG','--reference',str(reference),'-o',str(cram)+'##idx##'+str(cram)+'.crai',str(marked)]],[cram,Path(str(cram)+'.crai')],2)
         if bqsr_assets is None:
             cmd=gatk('BaseRecalibrator','-R',reference,'-I',cram,'-O',table)
             for site in sites:cmd+=['--known-sites',str(site)]
@@ -923,22 +1255,59 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             apply_input=cram
         else:
             from .build_preprocessing_bqsr import bqsr_training_argv
-            apply_input=files/'canonical_bqsr.bam'
+            canonical_bam=files/'canonical_bqsr.bam'
+            apply_input=marked if direct else canonical_bam
             bqsr_audit=root/'bqsr_training.private.json'
-            cmd=bqsr_training_argv(bqsr_assets,input_cram=cram,reference_fasta=reference,known_sites=sites,
-                recalibration_table=table,canonical_bam=apply_input,audit_json=bqsr_audit,
+            cmd=bqsr_training_argv(bqsr_assets,input_cram=marked if direct else cram,reference_fasta=reference,known_sites=sites,
+                recalibration_table=table,canonical_bam=canonical_bam,audit_json=bqsr_audit,
                 temporary_directory=root/'tmp',cpu_threads=threads,heap_gib=4,
                 training_workers=training_workers,queue_capacity=min(32,256//training_workers),
                 gatk_source_patch_assets=source_patch_assets,
                 source_patch_audit_json=source_patch_audit if source_patch_assets is not None else None)
-            outputs=[table,apply_input,bqsr_audit]
+            outputs=[table,bqsr_audit] if direct else [table,apply_input,bqsr_audit]
+            if native:
+                bins_report=root/'bins.private.jsonl'
+                cmd=native.training(cmd,bins_report,known_sites_index,parallel_bam=bqsr_bam_readers is not None)
+                outputs.append(bins_report)
             if source_patch_assets is not None:outputs.append(source_patch_audit)
-            run.stage('BaseRecalibrator',[cmd],outputs,8)
+            run.stage('BaseRecalibrator',[cmd],outputs,22 if bqsr_bam_readers else 8)
         if source_patch_assets is not None:
             from .build_preprocessing_gatk_sourcepatch import verify_gatk_source_patch_audit
             verify_gatk_source_patch_audit(source_patch_assets,source_patch_audit,entrypoint=selected_bqsr_mode)
-        run.stage('ApplyBQSR',[gatk('ApplyBQSR','-R',reference,'-I',apply_input,'--bqsr-recal-file',table,'-O',recal,'--create-output-bam-index','false')],[recal],8)
-        run.stage('recal_index',[[run.tool('samtools'),'quickcheck','-v',str(recal)],[run.tool('samtools'),'index','-@',str(max(0,threads-1)),str(recal),str(recal)+'.bai']],[Path(str(recal)+'.bai')],1)
+        if native:
+            native_work['training']=native.training_stats(bins_report)
+            index_used=json.loads(bqsr_audit.read_text()).get('shared_interval_index')
+            if index_used is not (known_sites_index is not None):raise RuntimeError('Unexpected BQSR index mode')
+            native_work['training']['shared_interval_index']=index_used
+            apply_report=root/'apply.private.json'
+            if alignment_shards>1 or parallel_markdup or bqsr_bam_readers:
+                records=json.loads(bqsr_audit.read_text())
+                total=records['all_decoded_records']
+                if fastq_evidence and total-records['secondary_records']-records['supplementary_records']!=2*fastq_evidence['pairs_written']:
+                    raise RuntimeError('Primary BWA count differs from cleaned paired FASTQ')
+                if parallel_markdup and (native_work['markdup']['total_records']!=total or
+                        native_work['markdup']['duplicates']!=records['duplicate_records']):
+                    raise RuntimeError('Duplicate or total counts differ between markdup and BQSR')
+            if bqsr_bam_readers:
+                evidence=json.loads(bqsr_audit.read_text())
+                if (evidence.get('parallel_bam_readers')!=bqsr_bam_readers or evidence.get('bam_chunks',0)<1
+                        or evidence.get('bam_index_records')!=evidence['all_decoded_records']
+                        or evidence['original_engine_calls']!=evidence['standard_training_filter_passed_records']):
+                    raise RuntimeError('Incomplete or inconsistent indexed BAM traversal')
+                native_work['training'].update(readers=bqsr_bam_readers,chunks=evidence['bam_chunks'])
+            command=native.apply(apply_input,reference,table,recal,apply_report,threads,stream=stream_recalibration)
+            apply_outputs=[recal,apply_report]
+            if stream_recalibration:apply_outputs.append(Path(str(recal)+'.bai'))
+            run.stage('ApplyBQSR',[command],apply_outputs,4)
+            native_work['apply']=native.apply_stats(apply_report,table,bqsr_audit)
+            if native_work['apply'].get('inline_bai') is not stream_recalibration:
+                raise RuntimeError('Recalibration index mode did not match plan')
+        else:
+            run.stage('ApplyBQSR',[gatk('ApplyBQSR','-R',reference,'-I',apply_input,'--bqsr-recal-file',table,'-O',recal,'--create-output-bam-index','false')],[recal],8)
+        if stream_recalibration:
+            run.stage('recal_index',[[run.tool('samtools'),'quickcheck','-v',str(recal)]],[],1)
+        else:
+            run.stage('recal_index',[[run.tool('samtools'),'quickcheck','-v',str(recal)],[run.tool('samtools'),'index','-@',str(max(0,threads-1)),str(recal),str(recal)+'.bai']],[Path(str(recal)+'.bai')],1)
         region_args=[item for region in selected_intervals for item in ('-L',region)]
         gvcf=files/'sample.g.vcf.gz'
         heap=min(8,max(4,int(budget/3)))
@@ -955,18 +1324,54 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 heap_gib=min(8,max(4,int(budget/3))),tmp_dir=root/'tmp',intervals=selected_intervals)
             hc.insert(1,'-XX:ActiveProcessorCount='+str(threads))
             hc=[value.replace('-XX:ParallelGCThreads=2','-XX:ParallelGCThreads=1') for value in hc]
-            gpu_env=gpu_environment(assets,gpu_uuid=gpu_uuid,max_device_bytes=int(gpu_memory_limit_gib*2**30))
+            # The same JVM owns the SW trace buffers until HC closes.
+            pairhmm_budget=int(gpu_memory_limit_gib*2**30)-(19*2**20 if native else 0)-hc_reserve
+            gpu_env=gpu_environment(assets,gpu_uuid=gpu_uuid,max_device_bytes=pairhmm_budget,
+                                    max_batch_pairs=2048)
+            run.env['LD_LIBRARY_PATH']=gpu_env['LD_LIBRARY_PATH']
             run.env.update({key:value for key,value in gpu_env.items() if key.startswith('FNIT_') or key=='CUDA_VISIBLE_DEVICES'})
 
+        original_library_path=run.env.get('LD_LIBRARY_PATH') if pairhmm_backend=='cpu' else _tool_environment(prefix).get('LD_LIBRARY_PATH')
         # Actual original HC command, including its existing Xms, is fixed above.
-        # CUDA/interval paths remain unchanged; this module only selects original
-        # CPU whole-contig JVM scheduling and performs complete output readback.
-        hc_execution=run_haplotypecaller(run,stage_api,hc,
-            [gvcf,Path(str(gvcf)+'.tbi')],bam=recal,reference=reference,threads=threads,
-            requested_workers=haplotypecaller_workers,guard_assets=hc_guard_assets,
-            scope=Scope(intervals=intervals,backend=pairhmm_backend),
-            bgzip_binding=binaries.get('bgzip'),tabix_binding=binaries.get('tabix'),
-            fallback_reason=hc_fallback_reason)
+        # Explicit whole-reference CUDA scheduling has a separate evidence path.
+        hc_outputs=[gvcf,Path(str(gvcf)+'.tbi')]
+        if native:
+            sw_report=root/'sw.private.jsonl'
+            hc=native.caller(hc,sw_report)
+            hc_outputs.extend([sw_report,gpu_audit])
+        if hc_assets is not None:
+            hc_report=root/'hc_cuda.private.json'
+            hc=hc_ext.attach(hc,hc_assets,hc_report,hc_cuda_mask)
+            hc_outputs.append(hc_report)
+            if not native:hc_outputs.append(gpu_audit)
+        cuda_workers=None
+        if pairhmm_backend=='cuda' and hc_capacity is not None:
+            cuda_workers=run_multi(run,stage_api,hc,hc_outputs,bam=recal,reference=reference,
+                threads=threads,plan=hc_capacity,guard_assets=hc_guard_assets,
+                bgzip_binding=binaries['bgzip'],tabix_binding=binaries['tabix'],gpu_uuid=gpu_uuid)
+            if cuda_workers is None:
+                if hc_replay:raise RuntimeError('No valid CUDA HC replay partition')
+                hc_fallback_reason='contig or downsampling constraints require one CUDA JVM'
+        if cuda_workers is not None:
+            hc_execution=cuda_workers
+            if hc_replay:
+                if cuda_workers.get('replay',{}).get('verified') is not True:
+                    raise RuntimeError('Missing verified HaplotypeCaller sampling evidence')
+                native_work['hc_replay']=cuda_workers['replay']
+        else:
+            hc_execution=run_haplotypecaller(run,stage_api,hc,
+                hc_outputs,bam=recal,reference=reference,threads=threads,
+                requested_workers=haplotypecaller_workers,guard_assets=hc_guard_assets,
+                scope=Scope(intervals=intervals,backend=pairhmm_backend),
+                bgzip_binding=binaries.get('bgzip'),tabix_binding=binaries.get('tabix'),
+                fallback_reason=hc_fallback_reason)
+        if pairhmm_backend=='cuda':
+            run.env['CUDA_VISIBLE_DEVICES']=''
+            if original_library_path is not None:run.env['LD_LIBRARY_PATH']=original_library_path
+            else:run.env.pop('LD_LIBRARY_PATH',None)
+        if native:native_work['smith_waterman']=cuda_workers['smith_waterman'] if cuda_workers else native.caller_stats(sw_report)
+        if hc_assets is not None:
+            native_work['haplotypecaller']=cuda_workers['haplotypecaller'] if cuda_workers else hc_ext.evidence(hc_report,gpu_uuid,hc_cuda_mask)
         # Coverage and alignment QC read the same indexed BAM independently.
         wgs=files/'wgs_metrics.txt'
         wgsargs=[]
@@ -988,6 +1393,10 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             wgsargs=['--INTERVALS',str(interval_list)]
         wgs_cmd=gatk('CollectWgsMetrics','-R',reference,'-I',recal,'-O',wgs,*wgsargs,
                      active_cpus=len(qc_budget['cpu_sets'][0]) if qc_budget else None)
+        raw,vcf=files/'genotyped.vcf.gz',files/'normalized.vcf.gz'
+        genotype_cmd=gatk('GenotypeGVCFs','-R',reference,'-V',gvcf,'-O',raw,*region_args,
+            active_cpus=len(qc_budget['cpu_sets'][2]) if config['concurrent_genotyping'] else None)
+        genotype_outputs=[raw,Path(str(raw)+'.tbi')]
         if qc_budget is None:
             run.stage('wgs_metrics',[wgs_cmd],[wgs],4)
         if qc_mode=='shared':
@@ -997,15 +1406,18 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                 '--PROGRAM','null','--PROGRAM','CollectAlignmentSummaryMetrics',
                 '--PROGRAM','CollectInsertSizeMetrics',
                 active_cpus=len(qc_budget['cpu_sets'][1]) if qc_budget else None)
-            if qc_budget:
+            if config['concurrent_genotyping']:
+                run.stage('parallel_qc_genotype',[wgs_cmd,metrics_cmd,genotype_cmd],
+                          [wgs,*qcoutputs,*genotype_outputs],qc_budget)
+            elif qc_budget:
                 run.stage('parallel_qc',[wgs_cmd,metrics_cmd],[wgs,*qcoutputs],qc_budget)
             else:
                 run.stage('alignment_insert_metrics',[metrics_cmd],qcoutputs,4)
         else:
             qcoutputs=[files/'alignment_metrics.txt',files/'insert_metrics.txt',files/'insert_metrics.pdf']
             run.stage('alignment_insert_metrics',[qc('CollectAlignmentSummaryMetrics','-R',reference,'-I',recal,'-O',qcoutputs[0]),qc('CollectInsertSizeMetrics','-I',recal,'-O',qcoutputs[1],'-H',qcoutputs[2])],qcoutputs,4)
-        raw,vcf=files/'genotyped.vcf.gz',files/'normalized.vcf.gz'
-        run.stage('genotype',[gatk('GenotypeGVCFs','-R',reference,'-V',gvcf,'-O',raw,*region_args)],[raw,Path(str(raw)+'.tbi')],8)
+        if not config['concurrent_genotyping']:
+            run.stage('genotype',[genotype_cmd],genotype_outputs,8)
         run.stage('normalize',[[run.tool('bcftools'),'norm','-f',str(reference),'-m','-any','--threads',str(max(0,threads-1)),str(raw),'-Oz','-o',str(vcf)],[run.tool('bcftools'),'index','-t',str(vcf)]],[vcf,Path(str(vcf)+'.tbi')],2)
         def verify_runtime_bindings():
             for p,expected in inputs.items():
@@ -1031,7 +1443,9 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if complete.exists():
             verify_runtime_bindings()
             saved=json.loads(complete.read_text())
-            if (saved.get('status')!='complete_verified' or saved.get('sample_id')!=sample_id
+            if (saved.get('native_cuda_work')!=native_work
+                    or saved.get('status')!='complete_verified' or saved.get('sample_id')!=sample_id
+                    or saved.get('fastq_backend')!=fastq_backend or saved.get('fastq_GPU_evidence')!=fastq_evidence
                     or saved.get('scope')!=config['calling_scope'] or saved.get('gvcf')!=str(gvcf)
                     or saved.get('vcf')!=str(vcf)):
                 raise RuntimeError('Final output identity changed')
@@ -1061,7 +1475,11 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         attempt.mkdir()
         oracle=attempt/'vcf_oracle'
         conversion_started=time.monotonic()
-        scan=vcf_oracle(vcf,sample_id,oracle)
+        if plink_backend=='cuda':
+            scan=vcf_oracle(vcf,sample_id,oracle,gpu_uuid=gpu_uuid,conda_prefix=toolkit,
+                            gpu_memory_limit_gib=gpu_memory_limit_gib)
+        else:
+            scan=vcf_oracle(vcf,sample_id,oracle)
         if scan['variants']:
             convert_plink(scan)
             verification=verify_and_split_plink(all_prefix,oracle,attempt/'plink',sample_id,scan['chromosome_counts'])
@@ -1069,18 +1487,21 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
             (attempt/'plink').mkdir()
             verification=dict(status='no_autosomal_variants',all_hard_calls_verified=None,variants=0,chromosome_counts={},files=[])
         verify_runtime_bindings()
-        gpu_work=False
+        gpu_work=fastq_evidence is not None or any(z['gpu_units'] for z in native_work.get('haplotypecaller',{}).values())
         gpu_summary=None
         if pairhmm_backend=='cuda':
-            gpu_summary=_gpu_evidence(gpu_audit,gpu_uuid,int(gpu_memory_limit_gib*2**30))
-            gpu_work=gpu_summary['gpu_pairs']>0
+            gpu_summary=cuda_workers['pairhmm'] if cuda_workers else _gpu_evidence(gpu_audit,gpu_uuid,pairhmm_budget)
+            gpu_work=gpu_work or gpu_summary['gpu_pairs']>0
+        gpu_work=gpu_work or scan.get('cuda',{}).get('kernel_launches',0)>0
         result=dict(status='complete_verified',completed_utc=_utc(),scope=config['calling_scope'],
             sample_id=sample_id,gvcf=str(gvcf),vcf=str(vcf),plink_directory=str(attempt/'plink'),
             scan=scan,PLINK=verification,stages=run.events,
             final_output_bindings=[*bind_outputs([gvcf,vcf],threads),*verification['files']],
             total_wall_seconds=time.monotonic()-started,final_PLINK_readback_seconds=time.monotonic()-conversion_started,
-            actual_GPU_work=gpu_work,GPU_evidence=gpu_summary,pairhmm_backend=pairhmm_backend,
-            bqsr_mode=selected_bqsr_mode,bqsr_workers=training_workers,
+            plink_backend=plink_backend, resumed=bool(resume),
+            fastq_backend=fastq_backend,fastq_GPU_evidence=fastq_evidence,
+            native_cuda_work=native_work,actual_GPU_work=gpu_work,GPU_evidence=gpu_summary,pairhmm_backend=pairhmm_backend,
+            bqsr_mode=selected_bqsr_mode,bqsr_workers=bqsr_bam_readers or training_workers,
             haplotypecaller_workers_requested=haplotypecaller_workers,
             haplotypecaller_used_parallel=hc_execution['used_parallel'],
             haplotypecaller_serial_reason=hc_execution.get('fallback_reason'),
@@ -1098,7 +1519,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
 def main(argv=None):
     parser=argparse.ArgumentParser(description=single_subj_preprocessing.__doc__)
     parser.add_argument('--config',required=True,help='JSON object with the Python function parameter names')
-    parser.add_argument('--haplotypecaller-workers',type=int,choices=(1,2,3),help='1 serial, 2..3 original HC JVMs; omitted uses bound config or auto')
+    parser.add_argument('--haplotypecaller-workers',type=int,choices=range(1,49),help='1 serial, 2..3 CPU JVMs or 2..48 CUDA JVMs on one GPU, whole contigs only')
     args=parser.parse_args(argv)
     configuration=json.loads(Path(args.config).read_text())
     if args.haplotypecaller_workers is not None:

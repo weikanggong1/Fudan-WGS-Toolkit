@@ -64,12 +64,17 @@ def atomic(path, value):
     os.replace(tmp, path)
 
 
-def vcf_oracle(vcf, sample_id, output_dir):
+def vcf_oracle(vcf, sample_id, output_dir, *, gpu_uuid=None, conda_prefix=None,
+               gpu_memory_limit_gib=2):
     """One bounded VCF scan, independent of PLINK, writing the expected BED axis.
 
     BED stores hard diploid genotypes, not phase or INFO/FORMAT quality fields.
     The complete VCF is retained. Only autosomes enter Toolkit's PLINK input.
     """
+    if gpu_uuid is not None:
+        from ._preprocessing_vcf_cuda import scan
+        return scan(vcf, sample_id, output_dir, gpu_uuid=gpu_uuid, conda_prefix=conda_prefix,
+                    gpu_memory_limit_gib=gpu_memory_limit_gib)
     target = Path(output_dir)
     target.mkdir()
     counts, excluded = {}, {}

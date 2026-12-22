@@ -40,11 +40,12 @@ def _utc():
 
 
 def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
-                            cpu_affinity=None, gpu_selftest_uuid=None):
+                            cpu_affinity=None, gpu_selftest_uuid=None, cuda_toolkit_prefix=None):
     """Return JSON-serializable classpath/nativeLib/hash assets after compilation.
 
     ``build_dir`` must be new and outside ``conda_prefix``. ``cpu_affinity`` is
-    one to four allowed Linux CPU IDs. CUDA is compiled for sm_80 (A100).
+    one to four allowed Linux CPU IDs. CUDA kernels target sm_80, sm_86 and sm_90. A separate
+    CUDA Conda prefix may supply the compiler and runtime without changing GATK.
     The build uses a fixed 4 GiB sampled process-PSS budget and requires another
     4 GiB of live memory headroom, plus 4 GiB of free build storage. Requested
     CPUs must fit the actual finite ancestor quota. These are admission and
@@ -52,7 +53,12 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
     An explicit GPU UUID runs the provider self-check on that device.
     """
     prefix = Path(conda_prefix).resolve(strict=True)
+    toolkit = Path(cuda_toolkit_prefix or prefix).resolve(strict=True)
+    if not (toolkit / "conda-meta").is_dir():
+        raise ValueError("cuda_toolkit_prefix must be a Conda environment")
     output = Path(build_dir).resolve()
+    if toolkit == output or toolkit in output.parents or output in toolkit.parents:
+        raise ValueError("build directory overlaps the CUDA environment")
     bundle = Path(__file__).resolve().parent / "_preprocessing_gpu"
     if not (prefix / "conda-meta").is_dir():
         raise ValueError("conda_prefix must be an existing Conda environment")
@@ -107,12 +113,12 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("provider") != PROVIDER or not manifest.get("files"):
         raise RuntimeError("Missing repaired packed source manifest")
-    tools = {name: prefix / "bin" / executable for name, executable in (
+    tools = {name: (prefix if name in ("java","javac","jar") else toolkit) / "bin" / executable for name, executable in (
         ("CC", "x86_64-conda-linux-gnu-gcc"), ("CXX", "x86_64-conda-linux-gnu-g++"),
         ("CUDACXX", "nvcc"), ("cmake", "cmake"), ("ninja", "ninja"),
         ("java", "java"), ("javac", "javac"), ("jar", "jar"))}
     if any(not path.is_file() or not os.access(path, os.X_OK) for path in tools.values()):
-        raise RuntimeError("Compiler, CUDA, CMake/Ninja and Java tools must exist in this prefix")
+        raise RuntimeError("Missing C++/CUDA toolchain in CUDA prefix or Java in GATK prefix")
     jars = [Path(gatk_jar).resolve(strict=True)] if gatk_jar else list(
         (prefix / "share").glob("*/gatk-package-4.2.0.0-local.jar"))
     if len(jars) != 1 or prefix not in jars[0].parents:
@@ -136,14 +142,18 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
         shutil.copyfile(source, target)
         if _sha(target) != expected:
             raise RuntimeError("Copied source SHA-256 differs: " + relative)
-    package_records = {p.name: _sha(p) for p in sorted((prefix / "conda-meta").glob("*.json"))}
+    def records():
+        return {str(p):_sha(p) for base in {prefix,toolkit}
+                for p in sorted((base/"conda-meta").glob("*.json"))}
+    package_records = records()
     temporary = output / "tmp"
     temporary.mkdir()
-    env = dict(os.environ, CONDA_PREFIX=str(prefix), JAVA_HOME=str(prefix),
+    env = dict(os.environ, CONDA_PREFIX=str(toolkit), JAVA_HOME=str(prefix),
                CC=str(tools["CC"]), CXX=str(tools["CXX"]), CUDAHOSTCXX=str(tools["CXX"]),
-               CUDACXX=str(tools["CUDACXX"]), CUDAToolkit_ROOT=str(prefix),
+               CUDACXX=str(tools["CUDACXX"]), CUDAToolkit_ROOT=str(toolkit),
                NVCC_PREPEND_FLAGS="--cudart=shared --cudadevrt=none",
-               PATH=str(prefix / "bin") + ":/usr/bin:/bin", LD_LIBRARY_PATH=str(prefix / "lib"),
+               PATH=f"{toolkit}/bin:{toolkit}/nvvm/bin:{prefix}/bin:/usr/bin:/bin",
+               LD_LIBRARY_PATH=f"{toolkit}/lib:{prefix}/lib",
                OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
                CUDA_VISIBLE_DEVICES=gpu_selftest_uuid or "", TMPDIR=str(temporary),
                CUDA_CACHE_PATH=str(output / "cuda_cache"), XDG_CACHE_HOME=str(output / "cache"))
@@ -233,12 +243,12 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
             step(name + "_version", [tools[name], "-version" if name == "javac" else "--version"])
         native = output / "native_build"
         step("configure", [tools["cmake"], "-S", snapshot / "integration", "-B", native,
-                           "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CUDA_ARCHITECTURES=80",
+                           "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CUDA_ARCHITECTURES=80;86;90",
                            "-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared", "-DCMAKE_CUDA_FLAGS=--cudadevrt=none",
                            "-DCMAKE_CXX_COMPILER=" + str(tools["CXX"]),
                            "-DCMAKE_CUDA_COMPILER=" + str(tools["CUDACXX"]),
                            "-DCMAKE_CUDA_HOST_COMPILER=" + str(tools["CXX"]),
-                           "-DCUDAToolkit_ROOT=" + str(prefix)])
+                           "-DCUDAToolkit_ROOT=" + str(toolkit)])
         step("compile", [tools["cmake"], "--build", native, "--parallel", str(min(2, len(cpus)))])
         classes = output / "classes"; classes.mkdir()
         headers = output / "jni_headers"; headers.mkdir()
@@ -264,12 +274,12 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
         artifacts = dict(adapterJar=adapter, nativeLib=native / "libfnit_pairhmm_jni.so",
                          cudaLibrary=native / "pairhmm_native/libpairhmm_cuda.so", gatkJar=jar)
         hashes = {key: _sha(path) for key, path in artifacts.items()}
-        if package_records != {p.name: _sha(p) for p in sorted((prefix / "conda-meta").glob("*.json"))}:
+        if package_records != records():
             raise RuntimeError("Conda package records changed during the build")
         result = dict(schema="fudan-preprocessing-gpu-assets-v1", status="compiled_components_passed_not_WGS",
                       **{key: str(path) for key, path in artifacts.items()},
                       classpath=str(adapter) + ":" + str(jar), originalClasspath=str(jar),
-                      condaPrefix=str(prefix), java=str(tools["java"]), provider=PROVIDER,
+                      condaPrefix=str(prefix), cudaToolkitPrefix=str(toolkit), java=str(tools["java"]), provider=PROVIDER,
                       builder_sha256=_sha(__file__), source_manifest_sha256=_sha(manifest_path),
                       sha256=hashes, identities={key: _identity(path) for key, path in artifacts.items()},
                       default_backend="CPU_original_GKL", optional_GPU_backend="explicit_forceGPU_or_calibrated_auto",
@@ -341,7 +351,8 @@ def gpu_environment(assets, *, gpu_uuid=None, max_device_bytes=2 * 2**30, max_ba
     if not 0 < max_device_bytes <= 18 * 2**30 or not 0 < max_batch_pairs <= 65536:
         raise ValueError("Native allocation or batch limit is out of range")
     prefix = assets["condaPrefix"]
-    return dict(os.environ, PATH=prefix + "/bin:/usr/bin:/bin", LD_LIBRARY_PATH=prefix + "/lib",
+    toolkit = assets.get("cudaToolkitPrefix",prefix)
+    return dict(os.environ, PATH=prefix + "/bin:/usr/bin:/bin", LD_LIBRARY_PATH=f"{toolkit}/lib:{prefix}/lib",
                 JAVA_HOME=prefix, CONDA_PREFIX=prefix, CUDA_VISIBLE_DEVICES=gpu_uuid or "",
                 FNIT_PAIRHMM_MAX_DEVICE_BYTES=str(max_device_bytes),
                 FNIT_PAIRHMM_MAX_BATCH_PAIRS=str(max_batch_pairs))
@@ -354,10 +365,11 @@ def main():
     parser.add_argument("--gatk-jar")
     parser.add_argument("--cpu-affinity", help="One to four allowed CPU IDs separated by commas")
     parser.add_argument("--gpu-selftest-uuid")
+    parser.add_argument("--cuda-toolkit-prefix")
     args = parser.parse_args()
     cpus = [int(value) for value in args.cpu_affinity.split(",")] if args.cpu_affinity else None
     result = build_preprocessing_gpu(args.conda_prefix, args.build_dir, gatk_jar=args.gatk_jar,
-        cpu_affinity=cpus, gpu_selftest_uuid=args.gpu_selftest_uuid)
+        cpu_affinity=cpus, gpu_selftest_uuid=args.gpu_selftest_uuid, cuda_toolkit_prefix=args.cuda_toolkit_prefix)
     print(json.dumps(result))
 
 
