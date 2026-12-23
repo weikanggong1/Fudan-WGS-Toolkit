@@ -985,8 +985,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                                      Path(__file__).with_name('_preprocessing_hc_merge.c'),
                                      Path(__file__).with_name('_preprocessing_hc_stream.py'),
                                      Path(__file__).with_name('_preprocessing_hc_index.py'),
-                                     Path(__file__).with_name('_preprocessing_hc_index.c'),
-                                     Path(sys.executable).resolve()])
+                                     Path(__file__).with_name('_preprocessing_hc_index.c')])
+                binaries['hc_replay_python']=bound(sys.executable)
                 binaries['hc_index_library']=bound(prefix/'lib/libhts.so')
         qc_assets=None
         if qc_exit_fix and post_budget is None:
