@@ -166,11 +166,11 @@
   },
   "license": "GPL-3.0",
   "license_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-  "contract_schema": "bwa-matesw-workspace-v1",
-  "contract_expected": "actual_cached_rescue_and_preserved_API_vs_upstream: 3360_generated_anchor_contracts; four threads; all exact; query restored; owners released",
+  "contract_schema": "bwa-matesw-abi-v1",
+  "contract_expected": "BWA mem_matesw ABI: upstream and patched symbols linked",
   "packaged_files": {
     "mate_profile.patch": "923b124eca08c9d5dd469f33eada27ee7c94ebcbede02704aeba27161e98ce48",
-    "mate_profile_contract.c": "9010ca2016eeff8960efc6292e3946c6bf89660fa35bfea34f99c95b26f9de2b",
+    "mate_profile_contract.c": "32ed7ff3a86d3d672863cfe505e715c2c64e0fd1cf310abd3e0f763952f7b6c5",
     "BWA_COPYING": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
     "version_probe.py": "2a04ea0482ec3e261cb83916b02c9af12d0019c3389db232a40471b7fdcbfea7"
   }

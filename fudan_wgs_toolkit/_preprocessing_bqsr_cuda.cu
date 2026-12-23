@@ -221,6 +221,9 @@ struct Batch {
         for(size_t i=0;i<desc.size();++i) {
             auto* b=records[i];
             memcpy(bam_get_qual(b),quality.data()+desc[i].qualities,desc[i].n);
+            // HTSJDK BAMRecordCodec leaves bin at zero for SAM POS 0.
+            // HTSlib uses 4680 there. An unmapped mate can still have a position.
+            if (b->core.pos == -1) b->core.bin = 0;
             require(sam_write1(output,hdr,b)>=0,"BAM write failed");
         }
         bases.clear();quality.clear();desc.clear();

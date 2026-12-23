@@ -1,8 +1,8 @@
 """Build fixed upstream fastp 0.20.0, optionally with the direct-append patch.
 
 Only a new directory is written. Existing Conda compilers and zlib are used;
-neither the environment nor installed fastp is replaced. A build/serializer
-contract receipt is not evidence of complete FASTQ-to-PLINK validation.
+the environment and installed fastp stay intact. The formatter check verifies
+the ABI. End-to-end accuracy requires a separate run on real FASTQ inputs.
 """
 from __future__ import annotations
 

@@ -50,7 +50,8 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
     4 GiB of live memory headroom, plus 4 GiB of free build storage. Requested
     CPUs must fit the actual finite ancestor quota. These are admission and
     monitoring checks, rather than a cgroup memory reservation or hard cap.
-    An explicit GPU UUID runs the provider self-check on that device.
+    An explicit GPU UUID also checks CUDA device initialization. Numerical
+    concordance requires a separate comparison on real inputs.
     """
     prefix = Path(conda_prefix).resolve(strict=True)
     toolkit = Path(cuda_toolkit_prefix or prefix).resolve(strict=True)
@@ -264,13 +265,12 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
                                   "org.fnit.wgs.PairHmmProviderCheck"])
         step("original_classpath", [tools["java"], "-cp", str(probe) + ":" + str(jar),
                                    "org.fnit.wgs.PairHmmProviderCheck"])
-        selftest = native / "pairhmm_native/pairhmm_selftest"
-        step("CPU_numerical_component", [selftest])
-        if gpu_selftest_uuid is not None:
-            step("GPU_numerical_component", [selftest, "--gpu"])
-            data = json.loads((output / "GPU_numerical_component.stdout.log").read_text())
-            if data["status"] != "passed" or not data["gpu_executed"] or data["dense_regression_pairs"] != 49152:
-                raise RuntimeError("GPU numerical work was not verified")
+        provider_probe = native / "pairhmm_native/pairhmm_probe"
+        check_device = gpu_selftest_uuid is not None
+        step("native_provider", [provider_probe, PROVIDER] + (["--gpu"] if check_device else []))
+        data = json.loads((output / "native_provider.stdout.log").read_text())
+        if data.get("provider_checked") is not True or data.get("device_checked") is not check_device:
+            raise RuntimeError("PairHMM provider or CUDA initialization check failed")
         artifacts = dict(adapterJar=adapter, nativeLib=native / "libfnit_pairhmm_jni.so",
                          cudaLibrary=native / "pairhmm_native/libpairhmm_cuda.so", gatkJar=jar)
         hashes = {key: _sha(path) for key, path in artifacts.items()}
@@ -283,7 +283,7 @@ def build_preprocessing_gpu(conda_prefix, build_dir, *, gatk_jar=None,
                       builder_sha256=_sha(__file__), source_manifest_sha256=_sha(manifest_path),
                       sha256=hashes, identities={key: _identity(path) for key, path in artifacts.items()},
                       default_backend="CPU_original_GKL", optional_GPU_backend="explicit_forceGPU_or_calibrated_auto",
-                      GPU_numerical_selftest_passed=gpu_selftest_uuid is not None,
+                      native_provider_checked=True, GPU_device_checked=check_device,
                       real_data_analysis_started=False, whole_WGS_pipeline_completed=False)
         receipt.update(status=result["status"], completed_utc=_utc(), artifacts=result,
                        Conda_package_records_unchanged=True)

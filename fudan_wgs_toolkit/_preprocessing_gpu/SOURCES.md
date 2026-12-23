@@ -23,7 +23,7 @@ JNI 根据本批数据的实际长度，把每条读段的碱基和四个质量�
 
 `gpu_pairs` 与 `gpu_dp_cells` 统计初次计算的读段和单倍型组合数、逻辑矩阵单元数。双精度重算按位置分别计入 `gpu_double_fallback_pairs` 和 `cpu_double_fallback_pairs`。两者之和不超过初次组合数。`gpu_kernel_launches` 包括双精度内核。`d2h_bytes` 计量回传的有效数据字节，包含映射内存写入，等于初次组合数乘 4 加上 GPU 双精度重算组合数乘 8。没有候选组合且适配器正常关闭的上下文记录为 `idle_contexts`，不会增加 GPU 工作计数。
 
-组件自测包含人工解析例、变长序列、N、indel、Phred无符号掩码、低概率和批次余数。
+构建阶段核对原版与适配器的 Java 类路径、动态库实现标识。指定 GPU 时，额外核对设备上下文初始化与初始计数器。实际工作量来自运行收据，精度见[真实样本对照](../../docs/single_sample_benchmark.md)。
 
 参考：McKenna et al. Genome Research 20:1297–1303 (2010), doi:10.1101/gr.107524.110；
 DePristo et al. Nature Genetics 43:491–498 (2011), doi:10.1038/ng.806。

@@ -22,7 +22,12 @@ struct Arena {
     void* state;
     size_t capacity_bytes;
 };
-Arena allocate(const char* uuid, int capacity);
+Arena allocate(const char* uuid, int capacity, bool pipeline=false);
+// Alternate host view, same stream and device storage. The owning arena
+// must outlive both views and is the only one passed to release().
+Arena alternate(const Arena& arena);
+void enqueue(Arena& arena, int count, size_t bases);
+void wait(Arena& arena);
 void evaluate(Arena& arena, int count, size_t bases);
 void release(Arena& arena);
 }

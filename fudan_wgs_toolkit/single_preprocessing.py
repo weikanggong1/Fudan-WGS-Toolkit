@@ -520,7 +520,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
                              pairhmm_backend='auto', gpu_uuid=None, gpu_memory_limit_gib=2, gpu_build_dir=None,
                              cuda_toolkit_prefix=None, plink_backend='auto',
                              native_cuda_dir=None, alignment_min_batch=0, known_sites_index=None,
-                             hc_cuda_dir=None, hc_cuda_mask=15, hc_replay=False,
+                             hc_cuda_dir=None, hc_cuda_mask=15, hc_replay=False, hc_pipeline=False,
                              alignment_mode='extension', seed_retry=False,
                              intervals=None, qc_mode='shared', bqsr_input='cram',
                              qc_exit_fix=True, runtime_build_dir=None, post_backend='original',
@@ -565,6 +565,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
     stream_recalibration writes the BAI inline, parallel_markdup preserves
     the single-read-group Sambamba 0.7.1 decisions in native C++.
     alignment_shards=2 or 3 splits whole -K batches in 'seed' or 'seed_bulk' mode.
+    hc_pipeline uses ordered traversal, calling and writing with a compatible replay build.
     sort_memory_gib is shared across all active sorting threads.
     A supplied GPU UUID selects CUDA PairHMM by default. Both ``fastq_backend``
     and ``plink_backend`` default to the selected PairHMM backend. Supplying
@@ -674,6 +675,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
     if type(hc_replay) is not bool or (hc_replay and (intervals is not None or
             pairhmm_backend!='cuda' or (haplotypecaller_workers or 1)<2)):
         raise ValueError('hc_replay requires full-reference CUDA HC with 2..48 JVMs')
+    if type(hc_pipeline) is not bool or (hc_pipeline and (not hc_replay or hc_cuda_dir is None or hc_cuda_mask!=15)):
+        raise ValueError('hc_pipeline requires ordered HC replay and all four CUDA HC modules')
     if type(alignment_shards) is not int or not 1<=alignment_shards<=3:
         raise ValueError('Use 1, 2 or 3 alignment_shards')
     if alignment_shards>1 and (not direct or alignment_mode not in ('seed','seed_bulk') or not sort_memory_gib or fastq_backend!='cuda'):
@@ -944,7 +947,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         source_files.append(Path(__file__).with_name('_preprocessing_hc_multi.py'))
         if pairhmm_backend=='cuda' and intervals is None and (haplotypecaller_workers or 1)>1:
             hc_capacity=plan_cuda_hc(cpus,budget,int(gpu_memory_limit_gib*2**30),haplotypecaller_workers,
-                                    sw=native_cuda_dir is not None,hc_mask=hc_cuda_mask if hc_cuda_dir else 0,replay=hc_replay)
+                                    sw=native_cuda_dir is not None,hc_mask=hc_cuda_mask if hc_cuda_dir else 0,
+                                    replay=hc_replay,pipeline=hc_pipeline)
         elif pairhmm_backend!='cpu' or intervals is not None:
             hc_fallback_reason='unsupported HC scope: retain original interval/CUDA command'
         else:
@@ -1046,6 +1050,8 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         hc_assets=None
         if hc_cuda_dir is not None:
             hc_assets=hc_ext.verify(hc_cuda_dir,prefix,toolkit,jars[0])
+            if hc_pipeline and not hc_assets.get('ordered_pipeline'):
+                raise ValueError('Rebuild the HC overlay with --ordered-pipeline before using hc_pipeline')
             source_files.extend(hc_ext.source_files())
             binaries['hc_cuda_manifest']=bound(hc_cuda_dir/'assets.json')
             for i,relative in enumerate(sorted(hc_assets['sha256'])):
@@ -1128,6 +1134,7 @@ def single_subj_preprocessing(read1, read2, reference_fasta, known_sites, output
         if hc_replay:
             if hc_capacity is None or not hc_capacity['replay']:raise RuntimeError('Requested HC replay is unavailable')
             config.update(hc_replay=True)
+            if hc_pipeline:config.update(hc_pipeline=True)
         if stream_recalibration:config.update(stream_recalibration=True)
         if sort_memory_gib is not None:
             if sort_memory_gib+20>budget:raise ValueError('Leave 20 GiB for BWA and sort overhead')

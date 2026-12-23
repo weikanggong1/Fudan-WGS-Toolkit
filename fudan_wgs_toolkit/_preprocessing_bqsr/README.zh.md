@@ -1,6 +1,10 @@
-# 原 GATK BQSR 并行训练与解码复用
+# 从 CRAM 并行训练 GATK BQSR
 
-此候选遍历原 markdup CRAM 一次，将全部解码记录写入临时工作 BAM，同时让多个
+本页说明 [单样本入口](../../docs/single_subj_preprocessing.md) 选择
+`bqsr_input="cram"` 且使用并行训练时的实现。
+单卡实测配置直接读取 BAM，参数见[完整配置](../../examples/single_sample.py)。
+
+程序遍历标记重复后的 CRAM 一次，将全部解码记录写入临时工作 BAM，同时让多个
 worker 调用原 GATK 校准引擎。每个 worker 独立持有参考读取器、已知位点读取器、
 header 和校准参数。它们的原生内存统计表按固定顺序合并，随后只运行一次原
 finalization、报告舍入和 quantization。原 ApplyBQSR 再读取工作 BAM 应用校准。
@@ -90,7 +94,7 @@ training_command = bqsr_training_argv(
 `assets.private.json`。返回 JSON 绑定 Java、adapter jar、原 GATK jar 的 SHA-256
 与文件身份，以及 classpath、entrypoint、固定 1000bp 预取值、当前 builder/manifest
 SHA 和成功收据的路径/SHA。命令生成器重新核验这些绑定、parallel schema 和收据
-的完整资产内容。旧串行 assets 不适用于这个入口。
+的完整资产内容。
 
 队列限制是记录数量限制。内存中还包括每个 worker 当前处理的记录、生产者副本、
 writer 的最多 256 条缓冲及各自参考/位点缓存，实际内存由整个进程树的 PSS 门禁约束。
@@ -103,7 +107,7 @@ BQSR 保留原 CPU 数值计算，不对该路径使用 TF32 或其他低精度�
 
 ## 命令行与原软件调用
 
-只构建适配器：
+以下命令单独构建适配器。
 
 ```bash
 python -m fudan_wgs_toolkit.build_preprocessing_bqsr \
@@ -111,7 +115,7 @@ python -m fudan_wgs_toolkit.build_preprocessing_bqsr \
   --build-dir /analysis/example/new_bqsr_build --cpu-affinity 0,1,2
 ```
 
-使用相同 CRAM、参考、已知位点和 JVM 设置的原训练对照：
+以下原版训练命令使用相同 CRAM、参考、已知位点和 JVM 设置。
 
 ```bash
 gatk --java-options '-Xmx4g -XX:ActiveProcessorCount=9 -XX:ParallelGCThreads=1' \
@@ -120,7 +124,7 @@ gatk --java-options '-Xmx4g -XX:ActiveProcessorCount=9 -XX:ParallelGCThreads=1' 
   --known-sites "$KNOWN_INDELS_VCF" -O "$RECALIBRATION_TABLE"
 ```
 
-候选训练提交后，仍调用原应用阶段：
+校准表写出后，使用原版 ApplyBQSR 应用校准。
 
 ```bash
 gatk --java-options '-Xmx4g -XX:ActiveProcessorCount=9 -XX:ParallelGCThreads=1' \

@@ -71,16 +71,21 @@ struct Bulk {
     size_t bytes=0;
     void clear(){count=0;selected=-1;bytes=0;}
 };
-thread_local Bulk bulk;
+thread_local Bulk bulk, prior;
 extern "C" int fw_bulk_enabled(){return bulk.arena!=nullptr;}
 extern "C" int fw_bulk_limit(){return bulk.limit;}
 extern "C" void fw_slot(int index){bulk.selected=index;}
 extern "C" void fw_batch_reset(){bulk.clear();}
-extern "C" void fw_batch_evaluate(){
-    if(!bulk.count)return;
-    evaluate(*bulk.arena, bulk.count, bulk.bytes);
-    ++native_lane->launch;
-    native_lane->candidates+=bulk.count;
+// Wait for the older bank, then publish the new one before BWA consumes
+// the old results. The other bank is never touched by the CPU during DMA.
+extern "C" void fw_batch_rotate(){
+    if(prior.count)fw_align::wait(*prior.arena);
+    if(bulk.count) {
+        enqueue(*bulk.arena,bulk.count,bulk.bytes);
+        ++native_lane->launch;
+        native_lane->candidates+=bulk.count;
+    }
+    std::swap(bulk,prior);
 }
 struct BatchStorage {
     std::vector<Arena> arenas;
@@ -93,7 +98,7 @@ struct BatchStorage {
         if(!arenas.empty() && n==int(arenas.size()) && depth==limit && device==uuid)return;
         clear();device=uuid; depth=limit;
         arenas.resize(n);
-        for(auto& a:arenas){a=allocate(uuid,depth);bytes+=a.capacity_bytes;}
+        for(auto& a:arenas){a=allocate(uuid,depth,true);bytes+=a.capacity_bytes;}
     }
 };
 
@@ -123,10 +128,11 @@ class CpuTeam {
             seen=generation;
             lock.unlock();
             native_lane=stats ? stats+tid : nullptr;
+            Arena other{};
             if(native_lane && native_lane->arena) {
-                bulk.arena=native_lane->arena;
-                bulk.limit=native_lane->capacity;
-                bulk.clear();
+                other=alternate(*native_lane->arena);
+                bulk=Bulk{native_lane->arena,native_lane->capacity};
+                prior=Bulk{&other,native_lane->capacity};
             }
             for(;;) {
                 const int64_t i=next.fetch_add(1,std::memory_order_relaxed);
@@ -135,7 +141,9 @@ class CpuTeam {
             }
             if(bulk.arena) {
                 fw_drain_plans();
+                ensure(!bulk.count && !prior.count,"Incomplete BWA extension pipeline");
                 bulk.arena=nullptr;
+                prior.arena=nullptr;
             }
             native_lane=nullptr;
             lock.lock();

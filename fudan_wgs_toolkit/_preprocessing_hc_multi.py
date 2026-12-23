@@ -113,8 +113,11 @@ def _hc_cpu_sets(cpus, workers, *, cpu_root=Path('/sys/devices/system/cpu')):
                 placement='socket_numa_smt' if len(cores) >= workers else 'shared_smt')
 
 
-def plan(cpus, task_gib, gpu_bytes, requested_workers, *, sw, hc_mask, replay=False):
+def plan(cpus, task_gib, gpu_bytes, requested_workers, *, sw, hc_mask, replay=False,
+         pipeline=False):
     """Return the capacity for an explicit CUDA whole-contig request."""
+    if type(pipeline) is not bool or (pipeline and (not replay or hc_mask != 15)):
+        raise ValueError("Pipelined HC requires ordered replay and all four HC modules")
     if type(replay) is not bool or (replay and (type(requested_workers) is not int
                                                or requested_workers < 2)):
         raise ValueError("Ordered HC replay requires explicit CUDA multi-JVM workers")
@@ -139,7 +142,12 @@ def plan(cpus, task_gib, gpu_bytes, requested_workers, *, sw, hc_mask, replay=Fa
     heap = min(8, math.floor((task_gib - 1) / workers) - 2)
     if workers > len(cpus) or heap < 2 or pair < MIN_PAIR_BYTES:
         raise hc.Unsupported("CUDA HC workers exceed the shared CPU, heap or explicit GPU budget")
-    return dict(workers=workers, **_hc_cpu_sets(cpus,workers),
+    placement = _hc_cpu_sets(cpus, workers)
+    if pipeline:
+        if min(placement['active_processors']) < 3:
+            raise hc.Unsupported("Pipelined HC needs three processors in each JVM")
+        placement['pipeline'] = True
+    return dict(workers=workers, **placement,
                 heap_gib_per_worker=heap, nonheap_gib_per_worker=2, controller_gib=1,
                 prospective_total_gib=1+workers*(heap+2), task_gib=task_gib,
                 gpu_bytes=gpu_bytes, pair_bytes=pair, extension_bytes=extra,
@@ -147,7 +155,7 @@ def plan(cpus, task_gib, gpu_bytes, requested_workers, *, sw, hc_mask, replay=Fa
                 driver_and_other_users_memory_included=False)
 
 
-def partition(rows, workers, *, replay=False):
+def partition(rows, workers, *, replay=False, pipeline=False):
     """Keep all starts requiring the default sampler in dictionary order.
 
     GATK 4.2 MultiIntervalLocalReadShard applies the read transformer and
@@ -173,7 +181,7 @@ def partition(rows, workers, *, replay=False):
         (risk if peak > 50 else normal).append(name)
     if replay:
         from ._preprocessing_hc_guard.replay import contiguous
-        return contiguous(order, cost, workers), risk
+        return contiguous(order, cost, workers, balance_indivisible=pipeline), risk
     n = min(workers, len(normal) + int(bool(risk)))
     if n < 2:
         return (), risk
@@ -252,6 +260,9 @@ def _worker_commands(serial, folders, intervals, budget, uuid):
         argv[argv.index('--native-pair-hmm-threads')+1] = '1'
         argv += ['-L', interval['path']]
         argv[1:1] = ['-Duser.language=en', '-Duser.country=US', '-Duser.timezone=UTC']
+        if budget.get('pipeline'):
+            paths['pipeline'] = folder/'ordered_calls.private.json'
+            argv.insert(1, '-Dfudan.hc.pipeline.audit=' + str(paths['pipeline']))
         # parallel_stage hides GPUs for CPU users. env execs the JVM in-place
         # under its own original PID/session and restores only the chosen UUID.
         commands.append(['/usr/bin/env', 'CUDA_VISIBLE_DEVICES='+uuid,
@@ -280,6 +291,16 @@ def _metrics(roles, uuid, budget):
         _check(peak <= budget['pair_bytes'] + budget['extension_bytes'], "HC worker exceeded its budget")
         results.append(dict(worker=index, pairhmm=pair, smith_waterman=sw, haplotypecaller=extensions,
                             sum_of_explicit_peaks=peak))
+        if budget.get('pipeline'):
+            audit = files['pipeline']
+            _check(0 < audit.stat().st_size <= 4096, "Missing HC pipeline audit")
+            report = json.loads(audit.read_bytes())
+            _check(isinstance(report, dict) and
+                   set(report) == {'submitted','called','written','call_ns','write_ns','enqueue_ns'} and
+                   all(type(v) is int and v >= 0 for v in report.values()) and
+                   report['submitted'] == report['called'] == report['written'],
+                   "Incomplete ordered HC worker")
+            results[-1]['pipeline'] = report
     _check(len(results) == budget['workers'] and sum(r['sum_of_explicit_peaks'] for r in results)
            <= budget['gpu_bytes'], "Incomplete or over-budget CUDA cohort")
     return results
@@ -297,6 +318,9 @@ def _aggregate(workers, manifest):
                 audit_scope='independently_verified_worker_manifest', worker_count=len(workers),
                 peaks_are_sum_of_worker_maxima=True)
     result = dict(pairhmm=pair)
+    if 'pipeline' in workers[0]:
+        result['pipeline'] = dict(workers=len(workers),
+                                  ordered_regions=sum(w['pipeline']['written'] for w in workers))
     if workers[0]['smith_waterman'] is not None:
         parts = [w['smith_waterman'] for w in workers]
         sw = dict(parts[0])
@@ -335,7 +359,8 @@ def _input_binding(runner, api, path):
 
 def _groups_plan(runner, requested, n):
     return plan(runner.cpuset, runner.budget / GIB, requested['gpu_bytes'], n,
-                sw=requested['sw'], hc_mask=requested['hc_mask'], replay=requested['replay'])
+                sw=requested['sw'], hc_mask=requested['hc_mask'], replay=requested['replay'],
+                pipeline=requested.get('pipeline', False))
 
 
 @hc._record_hc_failure
@@ -427,7 +452,7 @@ def run_multi(runner, api, serial, outputs, *, bam, reference, threads, plan,
     verify_hc_guard_assets(assets, conda_prefix=runner.prefix)
     guard_record = checked['outputs'][0]
     api.verify(guard_record)
-    groups, risky = partition(rows, plan['workers'], replay=replay)
+    groups, risky = partition(rows, plan['workers'], replay=replay, pipeline=plan.get('pipeline', False))
     if not groups:
         _check(not committed, "Previously committed CUDA HC partition disappeared")
         return None

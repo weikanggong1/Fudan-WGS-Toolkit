@@ -36,11 +36,7 @@ python -m fudan_wgs_toolkit._preprocessing_call_cuda.build \
 - `gpu_uuid` 是设备返回的完整物理 UUID。所有实例必须在同一设备上运行。调用方还需与任务分配记录核对。
 - `device_workspace_bytes` 是本 JVM 内 SW 输入序列、回溯矩阵及路径三个设备缓冲区的峰值字节数。JVM 同时只允许一个 SW 实例打开，多个串行实例取最大值。固定缓冲占 46,096 字节，回溯矩阵按需增长，合计最多 18,920,464 字节。每个 JVM 为 SW 预留 19 MiB，PairHMM 另行计量。此数值不含页锁定主机内存、CUDA 驱动和上下文开销。
 
-## Java 与 JNI 一致性检查
-
-本地 RTX 3060 使用预处理锁文件中的 GATK 4.2.0.0、OpenJDK 8u472、nvcc 12.4.131 和 CUDA Runtime 12.4.127。合成序列覆盖四种末端处理策略。在 4,000 次请求中，3,970 次进入 CUDA，4 次因长度超限由 Java 回退，26 次由 GATK 直接完成精确子串匹配。与原版 Java 对照，CIGAR 和起点偏移全部相同。另测最大矩阵 8192 × 1024 及两个维度分别越界的情况，结果一致。并发第二实例被拒绝，关闭后可再次打开。
-
-在含 4,587 条 150 bp 合成读段的 14 kb 区间，仅切换 HaplotypeCaller 的 SW 实现。原版 Java 和本组件产生的 119 条 GVCF 数据行逐字节相同，经原版 GenotypeGVCFs 得到的 22 条 VCF 数据行也全部相同。该 JVM 创建 1 个 SW 实例，107 次原生比对均由 CUDA 完成，峰值为 570,384 字节。此项测试验证调用链与小样本输出，未测完整人类基因组用时。
+完整样本的[HaplotypeCaller 耗时与 GVCF 一致性](../../docs/single_sample_benchmark.md)包含本组件。没有单独归因于 Smith–Waterman 的全样本加速比。
 
 ## 算法和来源
 

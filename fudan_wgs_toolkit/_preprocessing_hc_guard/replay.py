@@ -15,18 +15,26 @@ def _check(value, reason):
     hc.need(value, reason, hc.BindingError)
 
 
-def contiguous(names, cost, workers):
-    """Minimize the heaviest contiguous group for nonnegative additive work."""
+def contiguous(names, cost, workers, *, balance_indivisible=False):
+    """Minimize the heaviest contiguous group for positive additive work.
+
+    When a long unsplittable contig sets the optimum, several different
+    partitions have the same worst load. For the pipelined traversal also
+    minimize the largest *multi-contig* group. A contig above the candidate
+    limit must occupy a worker alone. Every other group obeys the limit.
+    Hence the worst load stays max(largest contig, optimal limit), but
+    smaller chromosomes need not be packed up to the size of the largest.
+    """
     names = list(names)
     weights = [cost[k] for k in names]
     n = min(len(names), workers)
     _check(n >= 2 and min(weights) > 0, "Replay needs at least two complete contigs")
-    lower, upper = max(weights), sum(weights)
+    lower, upper = (min(weights) if balance_indivisible else max(weights)), sum(weights)
     while lower < upper:
         limit = (lower + upper) // 2
         groups, load = 1, 0
         for weight in weights:
-            if load + weight > limit:
+            if load and load + weight > limit:
                 groups += 1
                 load = 0
             load += weight

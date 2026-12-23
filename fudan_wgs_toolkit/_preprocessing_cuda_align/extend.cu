@@ -252,9 +252,10 @@ struct Buffers {
     uint8_t* d_seq;
     Result* d_scores;
     int capacity;
+    bool pipeline;
 };
 }
-Arena allocate(const char* uuid,int capacity) {
+Arena allocate(const char* uuid,int capacity,bool pipeline) {
     cudaDeviceProp device{};
     checked(cudaGetDeviceProperties(&device,0));
     char id[41]="GPU-";
@@ -273,8 +274,11 @@ Arena allocate(const char* uuid,int capacity) {
     auto b=new Buffers;
     checked(cudaStreamCreateWithFlags(&b->stream,cudaStreamNonBlocking));
     checked(cudaMalloc(&b->device,total));
-    checked(cudaMallocHost(&b->host,total));
+    // Use two independent pinned host banks. Only one batch at a time is
+    // in flight per stream, so device allocations remain single-buffered.
+    checked(cudaMallocHost(&b->host,pipeline ? 2*total : total));
     b->capacity=capacity;
+    b->pipeline=pipeline;
     b->d_scores=(Result*)b->device;
     b->d_work=(Extension*)((uint8_t*)b->device+scores);
     b->d_seq=(uint8_t*)b->device+scores+tasks;
@@ -282,7 +286,16 @@ Arena allocate(const char* uuid,int capacity) {
                  (uint8_t*)b->host+scores+tasks, (Result*)b->host, b, total};
 }
 
-void evaluate(Arena& a,int count,size_t bases) {
+Arena alternate(const Arena& a) {
+    const auto& b=*(Buffers*)a.state;
+    if(!b.pipeline)std::abort();
+    uint8_t* host=static_cast<uint8_t*>(b.host)+a.capacity_bytes;
+    size_t scores=b.capacity*sizeof(Result), tasks=b.capacity*sizeof(Extension);
+    return Arena{reinterpret_cast<Extension*>(host+scores),host+scores+tasks,
+                 reinterpret_cast<Result*>(host),a.state,a.capacity_bytes};
+}
+
+void enqueue(Arena& a,int count,size_t bases) {
     Buffers& b=*(Buffers*)a.state;
     if(count<=0 || count>b.capacity || bases>size_t(count)*(MaxQ+MaxT))std::abort();
     checked(cudaMemcpyAsync(b.d_work,a.requests,count*sizeof(Extension),cudaMemcpyHostToDevice,b.stream));
@@ -290,7 +303,15 @@ void evaluate(Arena& a,int count,size_t bases) {
     align_seeds<<<(count+Warps-1)/Warps,Warps*32,0,b.stream>>>(b.d_work,b.d_seq,b.d_scores,count);
     checked(cudaGetLastError());
     checked(cudaMemcpyAsync(a.responses,b.d_scores,count*sizeof(Result),cudaMemcpyDeviceToHost,b.stream));
-    checked(cudaStreamSynchronize(b.stream));
+}
+
+void wait(Arena& a) {
+    checked(cudaStreamSynchronize(static_cast<Buffers*>(a.state)->stream));
+}
+
+void evaluate(Arena& a,int count,size_t bases) {
+    enqueue(a,count,bases);
+    wait(a);
 }
 
 void release(Arena& a) {

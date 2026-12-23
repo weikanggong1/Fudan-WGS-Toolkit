@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from urllib.request import urlopen
 
-from . import pileup
+from . import pileup, ordered
 from .activity import adapter as activity
 from .graph import adapter as graph
 from .paths import adapter as paths
@@ -32,12 +32,15 @@ def _sources():
 def _artifacts(root):
     return [root/'libhc.so',*sorted((root/'classes').rglob('*.class'))]
 
-def _upstream():
-    return {name:h for mod in PATCHES for name,h in mod.SOURCES.items()}
+def _patches(ordered_pipeline):
+    return PATCHES+(ordered,) if ordered_pipeline else PATCHES
 
-def _sources_for_build(local):
+def _upstream(ordered_pipeline=False):
+    return {name:h for mod in _patches(ordered_pipeline) for name,h in mod.SOURCES.items()}
+
+def _sources_for_build(local,ordered_pipeline=False):
     raw={}
-    for name,sha in _upstream().items():
+    for name,sha in _upstream(ordered_pipeline).items():
         if local is None:
             with urlopen(URL+name,timeout=60) as resp: b=resp.read(4<<20)
         else:
@@ -46,25 +49,29 @@ def _sources_for_build(local):
             raise ValueError('Wrong GATK 4.2 source: '+name)
         raw[name]=b.decode('utf-8')
     patched=raw.copy()
-    for mod in PATCHES:mod.patch(patched)
+    for mod in _patches(ordered_pipeline):mod.patch(patched)
     return {name:src.replace('import com.google.common.','import org.broadinstitute.hellbender.relocated.com.google.common.')
             for name,src in patched.items() if src!=raw[name]}
 
 def verify(root,prefix,toolkit,jar):
     root=Path(root).resolve(strict=True)
     item=json.loads((root/'assets.json').read_text())
+    pipeline=item.get('ordered_pipeline',False)
     if (item.get('schema')!=1 or item.get('commit')!=COMMIT or item.get('sources')!=_sources()
-            or item.get('gatk_inputs')!=_upstream() or digest(jar)!=GATK_SHA
+            or type(pipeline) is not bool or item.get('gatk_inputs')!=_upstream(pipeline) or digest(jar)!=GATK_SHA
             or item.get('jar')!=str(Path(jar).resolve()) or item.get('root')!=str(root)
             or item.get('prefix')!=str(Path(prefix).resolve()) or item.get('cuda')!=str(Path(toolkit).resolve())):
         raise ValueError('HC overlay differs from current sources or environment')
     parts=_artifacts(root)
-    if (len(parts)<7 or any(p.is_symlink() or root not in p.resolve(strict=True).parents for p in parts)
+    if (len(parts)<7 or any((root/'classes'/pileup.ROOT/(name+'.class')).is_file()!=pipeline
+                            for name in ('FudanOrderedCalls','HaplotypeCaller'))
+            or any(p.is_symlink() or root not in p.resolve(strict=True).parents for p in parts)
             or item['sha256']!={str(p.relative_to(root)):digest(p) for p in parts}):
         raise ValueError('HC adapter class or native library changed')
     return item
 
-def build(build_dir,*,conda_prefix,cuda_toolkit_prefix=None,source_dir=None):
+def build(build_dir,*,conda_prefix,cuda_toolkit_prefix=None,source_dir=None,ordered_pipeline=False):
+    if type(ordered_pipeline) is not bool:raise ValueError('ordered_pipeline must be boolean')
     root=Path(build_dir).resolve()
     prefix=Path(conda_prefix).resolve(strict=True)
     toolkit=Path(cuda_toolkit_prefix or prefix).resolve(strict=True)
@@ -72,15 +79,19 @@ def build(build_dir,*,conda_prefix,cuda_toolkit_prefix=None,source_dir=None):
     if digest(jar)!=GATK_SHA:raise ValueError('Incorrect GATK jar')
     for p in (ROOT,prefix,toolkit):
         if p==root or p in root.parents or root in p.parents:raise ValueError('Use a separate HC build directory')
-    if root.exists():return verify(root,prefix,toolkit,jar)
+    if root.exists():
+        assets=verify(root,prefix,toolkit,jar)
+        if ordered_pipeline and not assets.get('ordered_pipeline'):
+            raise ValueError('Rebuild HC with ordered_pipeline in a new directory')
+        return assets
     sources=_sources()
-    generated=_sources_for_build(source_dir)
+    generated=_sources_for_build(source_dir,ordered_pipeline)
     root.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root.parent) as d:
         temp=Path(d)
         stage=temp/'overlay'
         classes=stage/'classes';classes.mkdir(parents=True)
-        java=sorted(ROOT.rglob('*.java'))
+        java=sorted(p for p in ROOT.rglob('*.java') if ordered_pipeline or p.name!='FudanOrderedCalls.java')
         for name,code in generated.items():
             path=temp/name
             path.parent.mkdir(parents=True,exist_ok=True)
@@ -105,7 +116,8 @@ def build(build_dir,*,conda_prefix,cuda_toolkit_prefix=None,source_dir=None):
         run([*cmd,*sorted(ROOT.rglob('*.cu')),'-o',stage/'libhc.so'])
         if sources!=_sources():raise RuntimeError('HC source changed during build')
         info=dict(schema=1,root=str(root),prefix=str(prefix),cuda=str(toolkit),jar=str(jar.resolve()),
-                  commit=COMMIT,sources=sources,gatk_inputs=_upstream(),
+                  commit=COMMIT,sources=sources,gatk_inputs=_upstream(ordered_pipeline),
+                  ordered_pipeline=ordered_pipeline,
                   sha256={str(p.relative_to(stage)):digest(p) for p in _artifacts(stage)})
         atomic(stage/'assets.json',info)
         os.rename(stage,root)
@@ -147,4 +159,5 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for k in ('build-dir','conda-prefix','cuda-toolkit-prefix','source-dir'):
         parser.add_argument('--'+k,required=k in ('build-dir','conda-prefix'))
+    parser.add_argument('--ordered-pipeline',action='store_true')
     print(json.dumps(build(**vars(parser.parse_args())),indent=2))

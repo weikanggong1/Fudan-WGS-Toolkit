@@ -4,6 +4,6 @@
 
 fastp 使用 MIT 许可；原许可完整保存在 `FASTP_LICENSE`，构建目录中保留官方 `LICENSE`。直接追加补丁 `fastp-0.20.0-append-direct.patch` 的 SHA-256 为 `0e4d8f6a523db4f656b1472070887ad54c2f280c425452b4d573b12f77f39442`。补丁仅在 `Read` 新增完整长度检查后的直接追加方法，并替换普通双端通过记录写入两个文件缓冲区的调用；原过滤、adapter、overlap、质量修剪及压缩实现保持不变。此版本原来通过 `Read::toString()` 产生临时字符串；不能把后续版本显式分配 `new[]` 的实现当作 0.20.0 的原代码。
 
-`append_contract.cpp` 是项目的序列化/分配失败契约，分别对原版及补丁版实际 C++ 源码编译。它使用生成的边界字节输入验证输出及异常行为，不是生物数据或性能 benchmark。
+`append_contract.cpp` 随选定的源码编译和链接，核对 `Read::toString` 的方法签名与符号。补丁版还检查 `Read::appendToString` 和长度检查函数 `readAppendLength`。检查过程不创建读段，也不调用格式化函数。输出一致性和速度需要用同一份获准的真实 FASTQ 另行核验。
 
 原实现：[read.cpp](https://github.com/OpenGene/fastp/blob/v0.20.0/src/read.cpp)、[peprocessor.cpp](https://github.com/OpenGene/fastp/blob/v0.20.0/src/peprocessor.cpp)、[Makefile](https://github.com/OpenGene/fastp/blob/v0.20.0/Makefile)。

@@ -11,15 +11,15 @@ typedef struct {
 } fw_window_t;
 extern int fw_bulk_enabled(void);
 extern int fw_bulk_limit(void);
-extern void fw_batch_evaluate(void);
+extern void fw_batch_rotate(void);
 extern void fw_batch_reset(void);
 extern void fw_slot(int);
 extern void fw_plan_pair(int, const uint8_t*, int, const uint8_t*, int, int,
     int, const int8_t*, int,int,int,int,int,int,int,int, int*,int*);
 static __thread fw_window_t *fw_current;
 static __thread mem_alnreg_v *fw_dest;
-static __thread fw_window_t fw_windows[2048];
-static __thread int fw_count, fw_used;
+static __thread fw_window_t fw_windows[2][2048];
+static __thread int fw_count[2], fw_used, fw_active;
 typedef struct {
     const mem_opt_t *opt;
     const bntseq_t *bns;
@@ -30,7 +30,7 @@ typedef struct {
     fw_window_t *windows;
     mem_alnreg_v *out;
 } fw_read_t;
-static __thread fw_read_t fw_queue[512];
+static __thread fw_read_t fw_queue[2][512];
 
 // Regions are appended until mem_sort_dedup_patch. A clear bit proves that
 // no earlier alignment can contain this seed's first reference base. Hash
@@ -109,15 +109,24 @@ def _filter_chains(src):
     ''' + fast + '\n} else {\n' + loop + '\n}\n' + src[stop:]
 
 _HOLD = r"""
-void fw_drain_plans(void) {
-    if (!fw_count) return;
-    fw_batch_evaluate();
-    for (int j=0;j<fw_count;++j) {
-        fw_read_t *r=fw_queue+j;
+// Keep the read, chain and reference storage alive in its original bank
+// until the corresponding response is ready. The earlier bank always
+// commits first, even when the next one contains no eligible extensions.
+static void fw_rotate(void) {
+    fw_batch_rotate();
+    fw_active^=1;
+    for (int j=0;j<fw_count[fw_active];++j) {
+        fw_read_t *r=fw_queue[fw_active]+j;
         *r->out=fw_complete(r->opt,r->bns,r->pac,r->n,r->seq,r->chains,r->windows);
     }
     fw_batch_reset();
-    fw_count=fw_used=0;
+    fw_count[fw_active]=fw_used=0;
+}
+
+void fw_drain_plans(void) {
+    if (fw_count[fw_active]) fw_rotate();
+    if (fw_count[fw_active^1]) fw_rotate();
+    fw_active=0;
 }
 
 static int fw_defer(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t *pac,
@@ -126,9 +135,9 @@ static int fw_defer(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t *pac,
         chn.n>2048 || 2*chn.n>fw_bulk_limit()) return 0;
     if (chn.n == 1 && (!chn.a[0].n ||
         (chn.a[0].n==1 && chn.a[0].seeds[0].len == n))) return 0;
-    if (fw_count==512 || 2*(fw_used+chn.n)>fw_bulk_limit()) fw_drain_plans();
-    fw_window_t *windows=fw_windows+fw_used;
-    fw_queue[fw_count++]=(fw_read_t){opt,bns,pac,n,seq,chn,windows,fw_dest};
+    if (fw_count[fw_active]==512 || 2*(fw_used+chn.n)>fw_bulk_limit()) fw_rotate();
+    fw_window_t *windows=fw_windows[fw_active]+fw_used;
+    fw_queue[fw_active][fw_count[fw_active]++]=(fw_read_t){opt,bns,pac,n,seq,chn,windows,fw_dest};
     for (int j=0;j<chn.n;++j) {
         fw_window_t *x=windows+j;
         x->left=x->right=-1;

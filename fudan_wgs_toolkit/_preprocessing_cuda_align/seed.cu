@@ -24,6 +24,11 @@ using I=bwtintv_t;
 constexpr int MaxLength=512, MaxIntervals=48, Chunk=65536;
 constexpr int MaxCoordinates=4194304, MaxPerRead=16384;
 constexpr int RetryChunk=4096, RetryCoordinates=196608;
+// Nodes of the complete four-way tree, root 0, children 4*k+1 .. 4*k+4.
+// Keep all shorter prefixes: the pivot needs every change in interval
+// width, including those before the minimum reported seed length.
+constexpr int PrefixLength=9;
+constexpr int PrefixNodes=((1<<(2*(PrefixLength+1)))-1)/3;
 static_assert(MaxIntervals*Chunk/RetryChunk>=MaxLength);
 static_assert(uint64_t(RetryChunk)*RetryCoordinates<INT_MAX);
 static_assert(uint64_t(Chunk)*MaxPerRead<INT_MAX);
@@ -31,6 +36,7 @@ struct Index {
     U primary, total[5], sample_mask;
     const uint32_t* packed;
     const U* suffix;
+    const I* prefix;
 };
 struct Params {
     int minimum, split, width, rare, limit;
@@ -143,6 +149,16 @@ __device__ __forceinline__ I extend(Index f,I in,int nt) {
     return in;
 }
 
+// Each level reads only a fully completed parent level on the same stream.
+// Use the regular right extension, including its primary-row handling and
+// the zero/singleton rules. No new or sampled reference index is required.
+__global__ void make_prefix(Index f,I* table,int first,int size) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=size)return;
+    int parent=(first+i-1)>>2, base=i&3;
+    table[first+i]=parent?extend<false>(f,table[parent],base):single(f,base);
+}
+
 // Interleave scratch entries across reads to keep a warp's frontier together.
 struct List {
     I* data;
@@ -163,9 +179,13 @@ __device__ int pivot(Index f,Params p,const uint8_t* q,int n,int x,U floor,
                      List stack,List& out) {
     I candidate=single(f,q[x]);
     if(!candidate.x[2])return -1;
-    int end=x+1;
+    int end=x+1,key=q[x]+1;
     for(;end<n && q[end]<4;++end) {
-        I next=extend<false>(f,candidate,q[end]);
+        I next;
+        if(end-x<PrefixLength) {
+            key=4*key+1+q[end];
+            next=f.prefix[key];
+        } else next=extend<false>(f,candidate,q[end]);
         if(next.x[2]==candidate.x[2]) {
             candidate=next;
             continue;
@@ -223,10 +243,19 @@ __device__ bool collect(Index f,Params p,const uint8_t* q,int n,List temp,List& 
     }
     if(p.rare>0) {
         int x=0;
-        while(x<n) {
+        while(n-x>p.minimum) {
             int start=x++;
             if(q[start]>=4)continue;
-            I state=single(f,q[start]);
+            I state;
+            if(p.minimum>=PrefixLength) {
+                // No interval can be emitted before p.minimum+1 bases.
+                // As in the original loop, consume the first ambiguous
+                // base and restart immediately after it.
+                int key=q[start]+1;
+                while(x<start+PrefixLength && q[x]<4)key=4*key+1+q[x++];
+                if(x<start+PrefixLength){++x;continue;}
+                state=f.prefix[key];
+            } else state=single(f,q[start]);
             while(x<n) {
                 int base=q[x++];
                 if(base>=4)break;
@@ -357,7 +386,7 @@ struct Plan {
     size_t index_bytes,sa_bytes;
     static constexpr size_t workspace=
         sizeof(I)*Chunk*MaxIntervals*3+sizeof(U)*MaxCoordinates+
-        MaxLength*Chunk+sizeof(Read)*Chunk+sizeof(Size);
+        MaxLength*Chunk+sizeof(Read)*Chunk+sizeof(Size)+sizeof(I)*PrefixNodes;
     size_t bytes()const{return index_bytes+sa_bytes+workspace;}
 };
 
@@ -376,7 +405,7 @@ struct Engine {
     uint32_t* packed;
     U *samples,*positions;
     uint8_t* query;
-    I *frontier,*buffer,*matches;
+    I *frontier,*buffer,*matches,*prefix;
     Read* reads;
     Size* totals;
     std::vector<Read> host;
@@ -402,6 +431,12 @@ struct Engine {
         U blocks=(bwt->seq_len+127)/128;
         convert<<<(blocks+127)/128,128,0,stream>>>(reinterpret_cast<Block*>(packed),blocks);
         check(cudaGetLastError());
+        prefix=device<I>(PrefixNodes);
+        fm.prefix=prefix;
+        for(int first=1,size=4;first<PrefixNodes;first+=size,size*=4) {
+            make_prefix<<<(size+127)/128,128,0,stream>>>(fm,prefix,first,size);
+            check(cudaGetLastError());
+        }
         positions=device<U>(MaxCoordinates);
         frontier=device<I>(Chunk*MaxIntervals);
         buffer=device<I>(Chunk*MaxIntervals);
@@ -413,7 +448,7 @@ struct Engine {
     }
     ~Engine() {
         for(void* p:{(void*)packed,(void*)samples,(void*)positions,(void*)frontier,
-                     (void*)buffer,(void*)matches,(void*)query,(void*)reads,(void*)totals})
+                     (void*)buffer,(void*)matches,(void*)prefix,(void*)query,(void*)reads,(void*)totals})
             cudaFree(p);
         cudaStreamDestroy(stream);
     }
@@ -571,7 +606,7 @@ fw_align::SeedStats compute_seeds(const Inputs& batch,const char* uuid,size_t ex
     }
     require(uuid && !strcmp(id,uuid),"Wrong seed search device");
     static Engine cache(b,uuid,plan);
-    if(!cache.conversion_counted){++stats.launches;cache.conversion_counted=true;}
+    if(!cache.conversion_counted){stats.launches+=1+PrefixLength;cache.conversion_counted=true;}
     require(cache.origin==b && cache.uuid==uuid && cache.sizes.bytes()==stats.bytes,
             "Changing the CUDA FM index in a running process is unsupported");
     bool dense=true;

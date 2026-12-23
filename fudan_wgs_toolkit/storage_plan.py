@@ -1,4 +1,4 @@
-"""Filesystem accounting shared by real and synthetic preparation.
+"""Filesystem accounting for WGS cache preparation.
 
 Logical lengths, allocated blocks and unique inodes answer different questions.
 These measurements never traverse directory symlinks or treat unreadable paths

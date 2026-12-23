@@ -29,7 +29,7 @@ _PACKAGE = Path(__file__).resolve().parent / '_preprocessing_bwa'
 _STATUS = 'compiled_API_contract_passed_not_pipeline_validated'
 _BUILD_SCHEMA = 'fudan-bwa-build-v1'
 _ASSET_SCHEMA = 'fudan-bwa-assets-v1'
-_CONTRACT = 'bwa-matesw-workspace-v1'
+_CONTRACT = 'bwa-matesw-abi-v1'
 
 
 def _manifest():

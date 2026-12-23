@@ -1,10 +1,12 @@
-# 多表型基因集合检验
+# 基因集合底层接口与多卡调度
+
+若从 PLINK 缓存和表型 CSV 开始，请使用 [run_fast_wgs](association.md)。该页给出命令行、结果表列、原版 R 对照及 chr21 计时和精度的适用范围。本页前半部分面向已经构造稀疏变异块和数值矩阵的调用者，底层接口仅提供 Python 调用。文末的多卡示例直接调用统一入口。
 
 `fast_glm.matched.scan_genes` 在同一批样本上拟合独立的线性或逻辑回归，逐集合输出连续表型的 STAAR-O 或二分类表型的 STAAR-B 及其子检验。该接口不执行单点扫描，不使用 GRM。请先安装主包及 `threadpoolctl`。运行环境为 Linux、PyTorch、NumPy、SciPy 和支持 C++17 的 g++。二分类检验以及连续表型的大集合需要 CUDA 和支持目标 GPU 的 nvcc。基因集合输出不需要 PyArrow。
 
 ## Python 调用
 
-以下函数接收一个已通过质控的基因集合索引和同序的数值矩阵。调用前先用样本标识验证行顺序，再按表型需要的样本和协变量分组。不同样本组需要分别计算等位基因频率、集合成员及设计矩阵。
+以下函数接收从实际缓存提取的基因集合索引、协变量矩阵和已完成预处理的表型矩阵。调用前先用样本标识验证行顺序，再按表型需要的样本和协变量分组。每组分别计算等位基因频率，确定各集合包含的变异并生成设计矩阵。`covariates` 仅含协变量数据，函数会在首列添加截距。
 
 ```python
 from pathlib import Path
@@ -27,7 +29,7 @@ def run_group(block, covariates, phenotypes, output_directory, family):
             )
             target = Path(output_directory) / f"batch_{start:04d}"
             target.mkdir(parents=True, exist_ok=False)
-            publish_genes(target, block, model, merged, raw)
+            publish_genes(target, block, model, merged, raw, skipped=stats["skipped_indices"])
             # 批内表型列号从零开始，加上 start 恢复原列号。
             print(start, len(stats["scaled_pairs"]), len(stats["repaired"]))
             del model, merged, raw
@@ -41,11 +43,12 @@ def run_group(block, covariates, phenotypes, output_directory, family):
 - `family` 为 `continuous` 或 `binary`，每次调用只处理一种类型。
 - `threads` 控制集合计算工作线程数，默认 8。每个计算进程使用当前 CUDA 设备。多卡运行时可在进程启动前分别设置 `CUDA_VISIBLE_DEVICES`。
 - `model` 默认为空。若多个变异块共享相同行顺序、设计矩阵和表型，可先调用 `fast_engine.fit(X, Y, family)`，其中 X 和 Y 均须为 float64，再调用 `scan_genes(block, None, None, family, model=model)`。模型不含样本标识，调用方必须核对样本和表型顺序。
-- `spa_batch` 是一次 SPA 最多处理的候选数，默认 768。实际批量会随显存余量缩小。
+- `spa_batch` 是一次 SPA 最多处理的候选数，默认 768，范围为 1–8192。实际批量会随显存余量缩小。
 - `eigen_cpu_max` 是连续表型优先在 CPU 做完整特征值分解的集合大小上限，默认 2048。较大集合在显存允许时使用 GPU，内存不足时应减小同时分析的表型批量。
 
 - `gpu_burden` 默认为 True，二分类优先使用 CUDA 构建多权重负担。设为 False 保留 CPU 构建和 GPU 后续计算。
 - `prefetch` 控制预先准备的负担面板数，默认 5，范围 1 至 8。面板较大时可减小此值。
+- `on_mask` 默认为 `None`，接收受保护集合的状态变化，见下文超时保护。
 - `progress` 默认 None。传入线程安全的回调可获取每次完成的集合数增量。
 
 ### 变异块字段
@@ -106,7 +109,7 @@ def scan_both(block, continuous_model, binary_model, output):
 - `submit(family, batches, write, progress=None, on_mask=None)` 接收一个表型家族和多个批次。每批为零参数模型加载函数与一组 `(key, block)`，返回可等待的 Future。键由调用者指定，需唯一标识任务。加载函数应返回本批的 `fast_engine.fit` 结果。在流水线退出前不要修改任何输入。
 - `write(key, block, model, merged, raw, stats)` 负责保存一块。退出上下文时会等待全部写出，工作线程或写线程出错会抛出异常。示例写入新目录。需要断点续跑时，调用者应在发布后保存校验和、输入绑定和完成标记，重新提交前逐块核验。
 - `progress(key, count)` 接收这次新完成的集合数。计数可以从多个线程并发到达，累计计数时需加锁。使用单批接口 `scan_genes` 时，回调只接收增量 `count`。
-- `GeneScanner(model, threads=8, ...)` 用于一组已拟合模型的串行分块。进入上下文后调用 `scan(block, progress=None)` 返回 `merged, raw, stats`。在外层将 BLAS 线程数设为 1 以避免嵌套并行。
+- `GeneScanner(model, threads=8, ...)` 用于一组已拟合模型的串行分块。进入上下文后调用 `scan(block, progress=None, on_mask=None)` 返回 `merged, raw, stats`。在外层将 BLAS 线程数设为 1 以避免嵌套并行。
 
 ### 后端和精度
 
@@ -123,6 +126,8 @@ def scan_both(block, continuous_model, binary_model, output):
 - 写出时传入 `publish_genes(..., skipped=stats["skipped_indices"])`。CSV 保留原来的行顺序，缺失的概率写为 `NA`。返回的 `genes` 是集合总数，`omnibus` 是有效主检验数，`skipped_omnibus` 是跳过的主检验数，未跳过时该字段可省略。汇总显著性或计算相关系数时需剔除缺失值。
 
 ### 给超大集合设置时限
+
+统一入口 `run_fast_wgs` 默认在 20,000 个变异起启用 900 秒时限并设置 `skip_unconverged=True`。直接调用本页底层函数时，这两个保护选项需显式开启。
 
 在 Linux 上，`scan_genes`、`GeneScanner` 和 `GenePipeline` 可以对单个集合设置时限。默认关闭。只要为 `mask_timeout_s` 传入正数，程序就会将达到门槛的集合交给单独的进程处理。每个集合、每个表型批次独立计时。连续表型与二分类表型都支持该设置。
 
@@ -155,14 +160,38 @@ print(counts["omnibus"], counts.get("skipped_omnibus", 0))
 
 ## 按染色体分配 GPU
 
-若每条染色体有独立的输入和输出，可用 `dispatch_chromosomes` 将染色体依次分配给空闲的工作进程。每张卡同时运行一条染色体，进程内部使用 `cuda:0`。同一染色体的多列表型由上面的 `scan_genes` 分批处理。
+若每条染色体有独立的输入和输出，可用 `dispatch_chromosomes` 将染色体依次分配给空闲的工作进程。每张卡同时运行一条染色体，进程内部使用 `cuda:0`。以下示例假定缓存含 22 条常染色体，连续和二分类表分别包含要分析的全部表型。请按实际可用染色体、GPU 和 CPU 数量调整。每个工作进程独占输出根目录，单独校验完成块。
+
+将工作进程保存为 `my_gene_worker.py`。
+
+```python
+from pathlib import Path
+import sys
+from fudan_wgs_toolkit import run_fast_wgs
+
+chromosome = int(sys.argv[1])
+summary = run_fast_wgs(
+    prepared_directory="/data/prepared",
+    covariate_csv="/data/covariates.csv",
+    continuous_csv="/data/continuous.csv",
+    binary_csv="/data/binary.csv",
+    output_directory=Path("/data/by_chromosome") / f"task_{chromosome:02d}",
+    chromosome=chromosome,
+    analysis="gene",
+    device=0,
+    threads=8,
+    resume=True,
+)
+print(summary["chromosomes"][str(chromosome)]["families"], flush=True)
+```
+
+在相同目录将调度程序保存为 `run_queue.py`。
 
 ```python
 import sys
 from fudan_wgs_toolkit.fast_glm.gene_pool import dispatch_chromosomes
 
-# 分析脚本由调用者提供。它接收一个染色体编号，读取该条染色体的索引并调用 run_group。
-# 命令等价于在相应的 CUDA_VISIBLE_DEVICES 下调用 python my_gene_worker.py 1 等。
+# 调度器将一个染色体编号追加到工作进程命令，按 GPU 空闲顺序分配任务。
 exit_codes = dispatch_chromosomes(
     command=[sys.executable, "my_gene_worker.py"],
     chromosomes=range(1, 23),
@@ -170,6 +199,13 @@ exit_codes = dispatch_chromosomes(
     log_directory="logs",
     continue_on_error=True,
 )
+print(exit_codes)
+```
+
+在两个脚本所在目录运行。多个进程会同时读缓存，请为每个进程预留内存与临时磁盘空间。
+
+```bash
+python run_queue.py
 ```
 
 - `command` 为程序名和固定参数组成的列表。调度器在末尾追加十进制染色体编号，直接启动子进程。工作脚本应在结果校验成功后以 0 退出。
@@ -179,4 +215,4 @@ exit_codes = dispatch_chromosomes(
 
 - `continue_on_error` 默认值为 `False`，任一工作进程返回非零退出码后停止分配新任务。设为 `True` 时，空闲的 GPU 会继续运行其余染色体。两种模式都会等待正在执行的任务结束，并在有失败时以 `RuntimeError` 汇总失败的染色体及退出码。中断信号仍会终止子进程。
 
-全部成功时返回染色体编号到退出码的字典。续跑时由调用者校验已完成的输出，只将待处理的染色体传给调度器。
+全部成功时返回染色体编号到退出码的字典。示例设定 `resume=True`，可用相同参数再次运行队列来验证原目录并补算缺失块。调度器仅检查进程退出码，仍需在每个任务的 `complete.json` 中核对 `skipped`。

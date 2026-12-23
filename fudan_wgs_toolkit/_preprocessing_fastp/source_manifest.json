@@ -160,7 +160,7 @@
   },
   "packaged_files": {
     "fastp-0.20.0-append-direct.patch": "0e4d8f6a523db4f656b1472070887ad54c2f280c425452b4d573b12f77f39442",
-    "append_contract.cpp": "3fd91727fd4fbcf8783d8f5f04a8c44b624e876a6f1bd1a2b8f17238c0e29be6",
+    "append_contract.cpp": "84f4cc89f4212b198c0ca23b2d3283931d0ce03cfc1244c9fad010d70aecf1a9",
     "FASTP_LICENSE": "be7cc8eea36045f2d027240b749f8d3e575b727e203d4eaf31cd8be2b11b1436"
   }
 }
