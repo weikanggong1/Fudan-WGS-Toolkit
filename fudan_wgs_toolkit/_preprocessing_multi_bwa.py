@@ -57,7 +57,8 @@ def plan(shards,threads,memory_gib,device_bytes):
     job=threads//shards
     align=min(256,job-4)
     sort=min(8,max(2,job//6))
-    merge=min(16,threads//6,threads-shards*(sort+1)-1)
+    # Each sorted stream now has one independent merger-side decoder.
+    merge=min(16,threads//6,threads-shards*(sort+2)-1)
     return dict(jobs=shards,merge=merge,sort=sort,align=align,
                 sort_mib=memory_gib*1024//(shards*sort),gpu_bytes=device_bytes//shards)
 

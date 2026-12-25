@@ -144,6 +144,7 @@ static int fw_defer(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t *pac,
         mem_chain_t *c=chn.a+j;
         if (!c->n) {x->reference=0;continue;}
         x->reference=fw_fetch(opt,bns,pac,n,c,x->bounds);
+        if (!x->reference) continue;
         const mem_seed_t *best=c->seeds;
         for (int k=1;k<c->n;++k)
             if ((uint32_t)c->seeds[k].score>=(uint32_t)best->score) best=c->seeds+k;
@@ -160,6 +161,33 @@ static int fw_defer(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t *pac,
 }
 """
 
+_PAIR_ORDER = r"""
+// Pairing uses the actual surviving region counts, after BWA has inferred
+// insert sizes in the original order. Schedule multimappers and orphans
+// first. The worker receives the original pair index (also its hash input
+// and SAM output slot), and never changes the order within either read.
+static int *fw_pair_order(const mem_alnreg_v *regs, int pairs) {
+    int *order=malloc((size_t)pairs*sizeof(*order));
+    unsigned char *cost=malloc((size_t)pairs);
+    if (!order || !cost) {free(order);free(cost);return 0;}
+    int bins[7]={0};
+    for (int i=0;i<pairs;++i) {
+        size_t left=regs[2*i].n, right=regs[2*i+1].n, count=left+right;
+        int group=count>=128?0:count>=32?1:count>=8?2:
+                  count>=3?3:count && (!left || !right)?4:count?5:6;
+        cost[i]=group;
+        ++bins[group];
+    }
+    int offset=0;
+    for (int j=0;j<7;++j) {
+        int n=bins[j];bins[j]=offset;offset+=n;
+    }
+    for (int i=0;i<pairs;++i) order[bins[cost[i]]++]=i;
+    free(cost);
+    return order;
+}
+"""
+
 def patch(data):
     src=_filter_chains(data.decode())
     def change(a,b):
@@ -167,6 +195,54 @@ def patch(data):
         if src.count(a)!=1:
             raise RuntimeError('unexpected BWA alignment source: '+a[:40])
         src=src.replace(a,b)
+    # A singleton tree's only possible lower bound is its first chain.
+    # Promote to the BWA tree at the second insertion, in original order,
+    # including equal keys. Keep every call to test_and_merge unchanged.
+    change('tree = kb_init(chn, KB_DEFAULT_SIZE);', '''
+    tree = 0;
+    mem_chain_t first = {0};''')
+    change('if (kb_size(tree)) {', '''
+            if (!tree) {
+                to_add = !first.n || tmp.pos < first.pos ||
+                    !test_and_merge(opt, l_pac, &first, &s, rid);
+            } else {''')
+    change('} else to_add = 1;', '}')
+    change('kb_putp(chn, tree, &tmp);', '''
+                if (!first.n) first = tmp;
+                else {
+                    if (!tree) {
+                        tree = kb_init(chn, KB_DEFAULT_SIZE);
+                        kb_putp(chn, tree, &first);
+                    }
+                    kb_putp(chn, tree, &tmp);
+                }''')
+    change('kv_resize(mem_chain_t, chain, kb_size(tree));', '''
+    if (!tree) {
+        if (first.n) {
+            first.frac_rep = (float)l_rep / len;
+            kv_resize(mem_chain_t, chain, 1);
+            chain.a[chain.n++] = first;
+        }
+        if (bwa_verbose >= 4) printf("* fraction of repetitive seeds: %.3f\\n", (float)l_rep / len);
+        return chain;
+    }
+    kv_resize(mem_chain_t, chain, kb_size(tree));''')
+    change('ks_introsort(mem_ars_hash, n, a);', '''
+    if (n == 1) return n_pri;
+    ks_introsort(mem_ars_hash, n, a);''')
+    change('query = malloc(l_query);', '''
+    uint8_t local_query[512];
+    query = (unsigned)l_query <= sizeof(local_query) ? local_query : malloc(l_query);''')
+    change('free(query);', 'if (query != local_query) free(query);')
+    change('for (i = qb; i < qe; ++i) str->s[str->l++] = s->qual[i];',
+           'if (qe > qb) {memcpy(str->s+str->l,s->qual+qb,qe-qb);str->l+=qe-qb;}')
+    change('static void worker2(', _PAIR_ORDER+'static void worker2(')
+    invoke='fudan_finalize_for(opt->n_threads, worker2, &w, (opt->flag&MEM_F_PE)? n>>1 : n);'
+    change(invoke, '''
+    int *pair_order = (opt->flag & MEM_F_PE) && opt->n_threads > 1 && n >= 2048
+        ? fw_pair_order(w.regs,n>>1) : 0;
+    fudan_finalize_for(opt->n_threads, worker2, &w, (opt->flag&MEM_F_PE)? n>>1 : n, pair_order);
+    free(pair_order);''')
     start=src.index('void mem_chain2aln(')
     fetch=src.index('// get the max possible span',start)
     stop=src.index('srt = malloc(',fetch)
@@ -177,6 +253,12 @@ static uint8_t *fw_fetch(const mem_opt_t *opt,const bntseq_t *bns,const uint8_t 
     int i,rid;
     int64_t l_pac=bns->l_pac,max=0;
     uint8_t *rseq;
+    // A single full-length seed takes neither extension branch. Leave
+    // scoring, containment, seed coverage and CIGAR generation in BWA.
+    if (c->n==1 && c->seeds[0].qbeg==0 && c->seeds[0].len==l_query) {
+        rmax[0]=rmax[1]=0;
+        return 0;
+    }
 """+bounds+'return rseq;\n}\n'
     change(bounds,"""if (fw_current) {
         rmax[0]=fw_current->bounds[0];rmax[1]=fw_current->bounds[1];

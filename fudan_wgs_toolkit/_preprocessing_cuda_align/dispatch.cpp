@@ -486,8 +486,8 @@ extern "C" void fudan_cuda_for(int workers,Task task,void* data,int count) {
     ensure(n>0 && fclose(audit)==0,"Cannot commit private alignment audit");
 }
 
-extern "C" void fudan_finalize_for(int workers,Task task,void* data,int count) {
-    if(cpu_finalize && count>0)cpu_for(std::min(workers,count),task,data,count,nullptr,nullptr);
+extern "C" void fudan_finalize_for(int workers,Task task,void* data,int count,const int* order) {
+    if(cpu_finalize && count>0)cpu_for(std::min(workers,count),task,data,count,nullptr,order);
     else kt_for(workers,task,data,count);
     cpu_finalize=false;
 }

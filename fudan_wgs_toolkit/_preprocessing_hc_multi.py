@@ -201,6 +201,29 @@ def partition(rows, workers, *, replay=False, pipeline=False):
     return groups, risk
 
 
+def _place_pipeline(budget, rows, groups):
+    """Assign the largest physical CPU masks to the busiest ordered groups.
+
+    Use the actual guard scan and retain each whole mask, its NUMA affinity,
+    and the sampler schedule. No time-dependent host counters enter a resume.
+    """
+    weights = {r['contig']: r['length'] + hc.READ_COST_BASES * r['exact_original_filter_passing']
+               for r in rows}
+    loads = [sum(weights[name] for name in group) for group in groups]
+    active = budget['active_processors']
+    cpus = budget['cpu_sets']
+    _check(len(loads) == len(active) == len(cpus) == budget['workers'], "Missing HC worker")
+    rank = sorted(range(len(loads)), key=lambda i: -loads[i])
+    masks = sorted(range(len(cpus)), key=lambda i: -active[i])
+    indices = dict(zip(rank, masks))
+    budget['active_processors'] = [active[indices[i]] for i in range(len(active))]
+    budget['cpu_sets'] = [cpus[indices[i]] for i in range(len(cpus))]
+    # The shared native SW adapter serializes access to one device workspace.
+    # For other SW implementations do not assume cross-thread safety.
+    budget['pipeline_lanes'] = [min(5, cores) if budget['sw'] else 3
+                                for cores in budget['active_processors']]
+
+
 def _property(argv, key):
     entries = [v[len(key):] for v in argv if v.startswith(key)]
     _check(len(entries) == 1 and entries[0], "Invalid HC JVM property " + key)
@@ -263,6 +286,7 @@ def _worker_commands(serial, folders, intervals, budget, uuid):
         if budget.get('pipeline'):
             paths['pipeline'] = folder/'ordered_calls.private.json'
             argv.insert(1, '-Dfudan.hc.pipeline.audit=' + str(paths['pipeline']))
+            argv.insert(1, '-Dfudan.hc.pipeline.lanes=' + str(budget['pipeline_lanes'][i]))
         # parallel_stage hides GPUs for CPU users. env execs the JVM in-place
         # under its own original PID/session and restores only the chosen UUID.
         commands.append(['/usr/bin/env', 'CUDA_VISIBLE_DEVICES='+uuid,
@@ -296,8 +320,12 @@ def _metrics(roles, uuid, budget):
             _check(0 < audit.stat().st_size <= 4096, "Missing HC pipeline audit")
             report = json.loads(audit.read_bytes())
             _check(isinstance(report, dict) and
-                   set(report) == {'submitted','called','written','call_ns','write_ns','enqueue_ns'} and
+                   set(report) == {'submitted','called','written','call_ns','write_ns','enqueue_ns',
+                                   'prepared','reference_only','lanes','prepare_ns','reference_ns'} and
                    all(type(v) is int and v >= 0 for v in report.values()) and
+                   report['lanes'] == budget['pipeline_lanes'][index] and
+                   (report['lanes'] == 5 or report['reference_only'] == 0) and
+                   report['prepared'] + report['reference_only'] == report['submitted'] and
                    report['submitted'] == report['called'] == report['written'],
                    "Incomplete ordered HC worker")
             results[-1]['pipeline'] = report
@@ -457,6 +485,8 @@ def run_multi(runner, api, serial, outputs, *, bam, reference, threads, plan,
         _check(not committed, "Previously committed CUDA HC partition disappeared")
         return None
     budget = _groups_plan(runner, plan, len(groups))
+    if budget.get('pipeline'):
+        _place_pipeline(budget, rows, groups)
     root = runner.root/'files/hc_cuda_contigs'
     folders = [root/('worker_'+str(i)) for i in range(len(groups))]
     if replay and (runner.root/'stages/HaplotypeCaller_shards').exists():

@@ -41,9 +41,54 @@ def patch(sources):
 """)
     # The upstream empty-region branch looks at size *before* any clipping.
     # Its downstream calls to finalizeRegion are no-ops for a finalized region.
-    sources[pileup.ENGINE] = _replace(
+    engine = _replace(
         engine, 'givenAlleles.isEmpty() && region.size() == 0',
         'givenAlleles.isEmpty() && (originalSize < 0 ? region.size() : originalSize) == 0')
+
+    # One owner for assembly + PairHMM, one for realignment + genotyping.
+    # The continuation owns the region and likelihoods. It must not read
+    # the producer's ReferenceContext after the next assembly has begun.
+    start = engine.index('        if ( hcArgs.justDetermineActiveRegions )', engine.index('    List<VariantContext> fudanCall'))
+    cut = engine.index('        // Realign reads to their best haplotype.', start)
+    end = engine.index('\n    }\n\n    private boolean containsCalls', cut)
+    first = engine[start:cut]
+    if first.count('return NO_CALLS;') != 2 or first.count('return referenceModelForNoVariation(') != 5:
+        raise ValueError("Unexpected early returns in the pinned HC engine")
+    first = first.replace('return NO_CALLS;', 'return () -> NO_CALLS;').replace(
+        'return referenceModelForNoVariation(', 'return () -> referenceModelForNoVariation(')
+    first = _replace(first, 'logger, referenceReader, assemblyEngine, aligner,',
+                     'logger, assemblyReader, assemblyEngine, aligner,')
+    tail = engine[cut:end]
+    if 'referenceContext' in tail or 'likelihoodCalculationEngine' in tail:
+        raise ValueError("Unexpected state crossing the ordered call boundary")
+    engine = engine[:start] + """
+        return fudanAssemble(region, features, referenceContext, originalSize, referenceReader).get();
+    }
+
+    java.util.function.Supplier<List<VariantContext>> fudanAssemble(
+            final AssemblyRegion region, final FeatureContext features,
+            final ReferenceContext referenceContext, final int originalSize,
+            final ReferenceSequenceFile assemblyReader) {
+""" + first + """
+        return () -> {
+""" + tail + """
+        };
+""" + engine[end:]
+    ref = ('    private List<VariantContext> referenceModelForNoVariation(final AssemblyRegion region, '
+           'final boolean needsToBeFinalized, final List<VariantContext> VCpriors) {')
+    sources[pileup.ENGINE] = _replace(engine, ref, ref + """
+        return fudanReference(region, needsToBeFinalized, VCpriors, referenceReader);
+    }
+
+    void fudanWarmReference() {
+        if (hcArgs.standardArgs.genotypeArgs.samplePloidy != 2)
+            throw new IllegalStateException("Expected diploid reference confidence");
+        referenceConfidenceModel.getIndelPLs(2, 0);
+    }
+
+    List<VariantContext> fudanReference(final AssemblyRegion region, final boolean needsToBeFinalized,
+            final List<VariantContext> VCpriors, final ReferenceSequenceFile referenceReader) {
+""")
 
     caller = _replace(sources[CALLER], '    private HaplotypeCallerEngine hcEngine;',
                       '    private HaplotypeCallerEngine hcEngine;\n    private FudanOrderedCalls fudanPipeline;')
@@ -55,7 +100,8 @@ def patch(sources):
                 throw new IllegalStateException("Expected single-sample GVCF calling");
             }
             fudanPipeline = new FudanOrderedCalls(hcEngine, vcfWriter, referenceArguments.getReferencePath(),
-                                                  java.nio.file.Paths.get(receipt));
+                                                  java.nio.file.Paths.get(receipt),
+                                                  () -> getReferenceReader(referenceArguments));
         }
 """)
     call = '        hcEngine.callRegion(region, featureContext, referenceContext).forEach(vcfWriter::add);'

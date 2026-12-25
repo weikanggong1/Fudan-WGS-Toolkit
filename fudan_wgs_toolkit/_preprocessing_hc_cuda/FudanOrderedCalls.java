@@ -1,5 +1,6 @@
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller;
 
+import htsjdk.samtools.reference.ReferenceSequenceFile;
 import htsjdk.variant.variantcontext.VariantContext;
 import htsjdk.variant.variantcontext.writer.VariantContextWriter;
 import java.io.IOException;
@@ -8,10 +9,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.broadinstitute.hellbender.engine.AssemblyRegion;
 import org.broadinstitute.hellbender.engine.FeatureContext;
 import org.broadinstitute.hellbender.engine.FeatureManager;
@@ -19,15 +24,17 @@ import org.broadinstitute.hellbender.engine.ReferenceContext;
 import org.broadinstitute.hellbender.engine.ReferenceDataSource;
 
 /**
- * A single sampler and activity traversal, a single ordered caller and a
- * single writer. Keep the GVCF combiner alive across all region boundaries.
- * No queue owns an unfinalized read shared with the next region's pileup.
+ * One traversal and one combiner per JVM. Never divide a contig, reorder
+ * sampling, or concurrently invoke the same mutable assembly/genotyping
+ * component. The CUDA SW binding is synchronized and owns one workspace.
  */
 final class FudanOrderedCalls {
     private static final class Job {
         final AssemblyRegion region;
         final int beforeClipping;
         final long number;
+        final CountDownLatch ready = new CountDownLatch(1);
+        Supplier<List<VariantContext>> finishCall;
         List<VariantContext> output;
 
         Job(AssemblyRegion region, int beforeClipping, long number) {
@@ -38,67 +45,116 @@ final class FudanOrderedCalls {
     }
     private static final Job END = new Job(null, 0, -1);
     private final ArrayBlockingQueue<Job> regions = new ArrayBlockingQueue<>(8);
-    private final ArrayBlockingQueue<Job> results = new ArrayBlockingQueue<>(4);
+    // Limit retention of active-region likelihood matrices even if realignment stalls.
+    private final ArrayBlockingQueue<Job> assembled = new ArrayBlockingQueue<>(2);
+    private final ArrayBlockingQueue<Job> inactive = new ArrayBlockingQueue<>(8);
+    private final ArrayBlockingQueue<Job> order = new ArrayBlockingQueue<>(16);
     private final AtomicReference<Throwable> failed = new AtomicReference<>();
+    private final List<Thread> workers = new ArrayList<>();
     private final Path audit;
-    private final Thread caller;
-    private final Thread writer;
     private final HaplotypeCallerEngine engine;
+    private final boolean split, offload;
     private boolean closed;
-    // Single-owner counters, read after both joins.
-    private long submitted, called, written, callNanos, writeNanos, enqueueNanos;
+    // Each counter has just one writer. Read totals only after all joins.
+    private long submitted, prepared, called, references, written;
+    private long prepareNanos, callNanos, referenceNanos, writeNanos, enqueueNanos;
+
+    @FunctionalInterface
+    private interface Work { void run() throws Exception; }
+
+    private void worker(String name, Work work) {
+        final Thread thread = new Thread(() -> {
+            try {
+                work.run();
+            } catch (Throwable failure) {
+                failed.compareAndSet(null, failure);
+            }
+        }, name);
+        thread.setDaemon(true);
+        workers.add(thread);
+    }
 
     FudanOrderedCalls(final HaplotypeCallerEngine engine, final VariantContextWriter target,
-                      final Path reference, final Path audit) {
+                      final Path reference, final Path audit, final Supplier<ReferenceSequenceFile> openReader) {
         this.engine = engine;
         this.audit = audit;
         if (Files.exists(audit)) throw new IllegalStateException("Existing HC pipeline report");
-        caller = new Thread(() -> {
-            // AssemblyRegionWalker uses its own reference for isActive().
-            // Recreate each padded ReferenceContext using a private FASTA
-            // source so its mutable cache never races with the traversal.
-            try (ReferenceDataSource source = ReferenceDataSource.of(reference)) {
+        final int lanes = Integer.getInteger("fudan.hc.pipeline.lanes", 3);
+        if (lanes < 3 || lanes > 5) throw new IllegalArgumentException("Unexpected HC pipeline size");
+        split = lanes >= 4;
+        offload = lanes >= 5;
+        if (offload) {
+            engine.fudanWarmReference();
+            worker("HC-reference", () -> {
+                try (ReferenceSequenceFile reader = openReader.get()) {
+                    while (true) {
+                        final Job job = receive(inactive);
+                        if (job == END) return;
+                        final long start = System.nanoTime();
+                        job.output = engine.fudanReference(job.region, true, Collections.emptyList(), reader);
+                        referenceNanos += System.nanoTime() - start;
+                        references++;
+                        job.ready.countDown();
+                    }
+                }
+            });
+        }
+        worker("HC-assembly", () -> {
+            try (ReferenceDataSource source = ReferenceDataSource.of(reference);
+                 ReferenceSequenceFile reader = split ? openReader.get() : null) {
                 while (true) {
                     final Job job = receive(regions);
                     if (job == END) {
-                        send(results, END);
+                        if (split) send(assembled, END);
                         return;
                     }
-                    if (job.number != called) throw new IllegalStateException("Unordered HC input");
                     final long start = System.nanoTime();
-                    job.output = engine.fudanCall(job.region, new FeatureContext((FeatureManager)null, job.region.getPaddedSpan()),
-                            new ReferenceContext(source, job.region.getPaddedSpan()), job.beforeClipping);
-                    callNanos += System.nanoTime() - start;
-                    called++;
-                    send(results, job);
+                    final FeatureContext features = new FeatureContext((FeatureManager)null, job.region.getPaddedSpan());
+                    final ReferenceContext context = new ReferenceContext(source, job.region.getPaddedSpan());
+                    if (split) {
+                        job.finishCall = engine.fudanAssemble(job.region, features, context, job.beforeClipping, reader);
+                        prepareNanos += System.nanoTime() - start;
+                        prepared++;
+                        send(assembled, job);
+                    } else {
+                        job.output = engine.fudanCall(job.region, features, context, job.beforeClipping);
+                        callNanos += System.nanoTime() - start;
+                        prepared++;
+                        called++;
+                        job.ready.countDown();
+                    }
                 }
-            } catch (Throwable failure) {
-                failed.compareAndSet(null, failure);
             }
-        }, "HC-ordered-call");
-        writer = new Thread(() -> {
-            try {
-                while (true) {
-                    final Job job = receive(results);
-                    if (job == END) return;
-                    if (job.number != written) throw new IllegalStateException("Unordered HC output");
-                    final long start = System.nanoTime();
-                    for (VariantContext value : job.output) target.add(value);
-                    writeNanos += System.nanoTime() - start;
-                    written++;
-                }
-            } catch (Throwable failure) {
-                failed.compareAndSet(null, failure);
+        });
+        if (split) worker("HC-genotype", () -> {
+            while (true) {
+                final Job job = receive(assembled);
+                if (job == END) return;
+                final long start = System.nanoTime();
+                job.output = job.finishCall.get();
+                job.finishCall = null;
+                callNanos += System.nanoTime() - start;
+                called++;
+                job.ready.countDown();
             }
-        }, "HC-ordered-write");
-        caller.setDaemon(true);
-        writer.setDaemon(true);
-        caller.start();
+        });
+        worker("HC-ordered-write", () -> {
+            while (true) {
+                final Job job = receive(order);
+                if (job == END) return;
+                if (job.number != written) throw new IllegalStateException("Unordered HC output");
+                while (!job.ready.await(100, TimeUnit.MILLISECONDS)) check();
+                final long start = System.nanoTime();
+                for (VariantContext value : job.output) target.add(value);
+                writeNanos += System.nanoTime() - start;
+                written++;
+            }
+        });
         try {
-            writer.start();
+            for (Thread thread : workers) thread.start();
         } catch (Throwable failure) {
             failed.compareAndSet(null, failure);
-            join(caller);
+            for (Thread thread : workers) join(thread);
             throw failure;
         }
     }
@@ -113,7 +169,11 @@ final class FudanOrderedCalls {
         }
         final Job job = new Job(region, engine.fudanPrepare(region), submitted);
         final long start = System.nanoTime();
-        send(regions, job);
+        // The exact early branches of GATK in the supported no-alleles,
+        // no-priors mode. Test the size before clipping, as the original does.
+        final boolean refOnly = offload && (!region.isActive() || job.beforeClipping == 0);
+        send(order, job);
+        send(refOnly ? inactive : regions, job);
         enqueueNanos += System.nanoTime() - start;
         submitted++;
     }
@@ -162,19 +222,24 @@ final class FudanOrderedCalls {
         if (closed) return;
         closed = true;
         try {
-            if (success) send(regions, END);
-            else failed.compareAndSet(null, new IllegalStateException("HC traversal aborted"));
+            if (success) {
+                send(regions, END);
+                if (offload) send(inactive, END);
+                send(order, END);
+            } else failed.compareAndSet(null, new IllegalStateException("HC traversal aborted"));
         } finally {
-            join(caller);
-            join(writer);
+            for (Thread thread : workers) join(thread);
         }
         if (!success) return;
         check();
-        if (submitted != called || submitted != written)
+        if (prepared != called || submitted != called + references || submitted != written)
             throw new IllegalStateException("Incomplete HC pipeline");
-        String stats = "{\"submitted\":" + submitted + ",\"called\":" + called +
+        String stats = "{\"submitted\":" + submitted + ",\"called\":" + (called + references) +
                        ",\"written\":" + written + ",\"call_ns\":" + callNanos +
-                       ",\"write_ns\":" + writeNanos + ",\"enqueue_ns\":" + enqueueNanos + "}\n";
+                       ",\"prepared\":" + prepared + ",\"reference_only\":" + references +
+                       ",\"lanes\":" + (workers.size() + 1) + ",\"prepare_ns\":" + prepareNanos +
+                       ",\"reference_ns\":" + referenceNanos + ",\"write_ns\":" + writeNanos +
+                       ",\"enqueue_ns\":" + enqueueNanos + "}\n";
         try {
             Files.write(audit, stats.getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
         } catch (IOException e) {

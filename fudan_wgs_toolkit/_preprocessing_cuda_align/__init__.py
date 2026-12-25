@@ -54,7 +54,7 @@ def _patch(source):
         raise RuntimeError('Unexpected BWA-MEM source layout')
     hook = (b'/* Modified by Fudan WGS Toolkit for CUDA extension. */\n'
             b'extern void fudan_cuda_for(int,void(*)(void*,int,int),void*,int);\n'
-            b'extern void fudan_finalize_for(int,void(*)(void*,int,int),void*,int);\n'
+            b'extern void fudan_finalize_for(int,void(*)(void*,int,int),void*,int,const int*);\n'
             b'#define ksw_extend2 fudan_extend\n')
     steps = (
         (b'#include "bwamem.h"', b'#include "bwamem.h"\n'

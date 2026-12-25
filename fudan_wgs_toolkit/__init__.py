@@ -1,6 +1,6 @@
 """Single-sample preprocessing, PLINK preparation and multi-phenotype analysis."""
 
-__version__ = "0.17.0.dev13"
+__version__ = "0.17.0.dev14"
 __all__ = ["single_subj_preprocessing", "prepare_WGS_data", "run_fast_wgs"]
 
 

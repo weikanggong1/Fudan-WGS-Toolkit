@@ -220,7 +220,7 @@ single_subj_preprocessing --config "$OUT/$SAMPLE_ID/gpu.json"
 |---|---|---|
 | `pairhmm_backend` | `"auto"` | `cpu` 使用原版 GATK/GKL，`cuda` 使用 CUDA/JNI。自动模式下提供 `gpu_uuid` 时选 CUDA。 |
 | `hc_cuda_dir` | `None` | HC CUDA 扩展构建目录，需要 CUDA PairHMM。默认不加载这四项扩展。 |
-| `hc_cuda_mask` | `15` | 1–15 的位掩码。活跃区域 1、组装图 2、单倍型路径 4、二倍体似然 8，选择项相加。每个模块预留 128 MiB。 |
+| `hc_cuda_mask` | `15` | 1–15 的位掩码。活跃区域 1、组装图 2、单倍型路径 4、二倍体似然 8，选择项相加。多进程模式下各模块每组分别预留 1、128、4 和 18 MiB。 |
 | `haplotypecaller_workers` | `None` | 全参考 CPU 可选 1–3 个 JVM，CUDA 为 1–48 个。1 表示串行。默认 CPU 按资源选择，CUDA 串行。 |
 | `haplotypecaller_guard_assets` | `None` | HC 并行预检的资产字典或 JSON 路径，用于核验下采样策略及并行条件。 |
 | `haplotypecaller_guard_build_dir` | `None` | 无现成资产时的预检构建目录，默认 `output_dir/hc_guard_build`。 |
@@ -231,6 +231,15 @@ single_subj_preprocessing --config "$OUT/$SAMPLE_ID/gpu.json"
 | `qc_exit_fix` | `True` | 原版质控通过适配入口在工具正常返回后退出 JVM，减少空等。`False` 走原 GATK 启动入口。 |
 | `runtime_build_dir` | `None` | 原版质控 JVM 适配器构建目录，默认 `output_dir/runtime_build`。 |
 | `plink_backend` | `"auto"` | `cpu` 或 `cuda` 选择独立 VCF 解析和 BED 预期值计算，默认跟随 PairHMM。均由 PLINK 2 写 BED。 |
+
+### 单卡任务如何分配
+
+从 `0.17.0.dev14` 起，升级时请在新目录[重建原生 CUDA 和有序 HC](preprocessing_build.md)。已完成的旧任务保留原构建和运行记录。完整示例见[单样本调用](../examples/single_sample.py)。
+
+- **BWA** 保留原始批次、插入片段估计顺序与读段编号。种子命中多的读段和有多个候选位置的读段对优先计算，结果仍写回原槽位。多路排序输出各自预读，归并时同坐标、同链的记录按原分片和片内顺序写入 BAM。
+- **HaplotypeCaller** 用预检得到的参考长度和实际通过过滤的读段数估算组负载，将核数较多的 CPU 组优先分给较重的参考序列组。每条参考序列仍由一个 JVM 处理。遍历与下采样按原顺序执行，写出时按区域序号等待结果。
+- **组内并行** 在 `hc_pipeline=True` 且启用 CUDA Smith–Waterman 时，分到 4 个处理器的组可同时进行前一区域的重比对和分型、后一区域的组装和 PairHMM。达到 5 个处理器时，独立线程处理非活跃或原本无读段的区域。各线程使用独立参考读取器。只有 3 个处理器或不使用 CUDA Smith–Waterman 时，保留遍历、调用和写出三步。
+- **核验** 每个 `files/hc_cuda_contigs/worker_*/ordered_calls.private.json` 记录并行阶段数 `lanes`、常规路径区域数 `prepared` 和专门分流的区域数 `reference_only`。两者之和必须与提交、调用、写出总数分别相等。`prepare_ns`、`call_ns`、`reference_ns`、`write_ns` 和 `enqueue_ns` 分别记录组装阶段、调用阶段、独立参考计算、写出和等待入队的纳秒数。各阶段有重叠，比较性能请用总阶段的 `wall_seconds`。
 
 ### 可选的原软件源码构建
 

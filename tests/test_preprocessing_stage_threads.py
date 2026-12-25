@@ -40,7 +40,7 @@ class Threads(unittest.TestCase):
             for cpus in range(jobs*16, 257):
                 spec = bwa.plan(jobs, cpus, 96, 18 << 30)
                 self.assertLessEqual((spec['align']+4)*jobs, cpus)
-                self.assertLessEqual((spec['sort']+1)*jobs + spec['merge']+1, cpus)
+                self.assertLessEqual((spec['sort']+2)*jobs + spec['merge']+1, cpus)
                 self.assertLessEqual(spec['sort_mib']*spec['sort']*jobs, 96*1024)
                 self.assertLessEqual(spec['gpu_bytes']*jobs, 18 << 30)
         for args in [(3,47,96,18), (3,96,4,18), (3,96,96,14), (1,96,96,18)]:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fudan-wgs-toolkit"
-version = "0.17.0.dev13"
+version = "0.17.0.dev14"
 description = "Fudan WGS Toolkit: PLINK preparation and multi-phenotype GPU association analysis"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}

@@ -20,13 +20,21 @@ __device__ __forceinline__ int boundary(int k, int open, int extend, int mode) {
 // occupy adjacent words. Only two columns of score exchange are live.
 __global__ void __launch_bounds__(1024)
 align_kernel(const unsigned char* sequences, int n, int m, int match, int miss,
-             int open, int extend, int mode, short *trace, int *path) {
+             int open, int extend, int mode, short *trace, int *path, bool mapped) {
     const int col = threadIdx.x;
     const int pitch = m + 1;
     const bool live = col < m;
-    const unsigned char b = live ? sequences[n+col] : 0;
     const int neg = -1073741824;
     extern __shared__ Cell exchange[];
+    // One block owns both inputs. For short pairs coalesce the host reads
+    // once instead of submitting two DMA transfers for every alignment.
+    if (mapped) {
+        auto* local = reinterpret_cast<unsigned char*>(exchange + 2*pitch);
+        for (int k=col; k<n+m; k+=blockDim.x) local[k]=sequences[k];
+        __syncthreads();
+        sequences = local;
+    }
+    const unsigned char b = live ? sequences[n+col] : 0;
     Cell *prior = exchange, *next = exchange + pitch;
     int upper = boundary(col+1,open,extend,mode);
     int corner = boundary(col,open,extend,mode);
@@ -114,6 +122,8 @@ struct Device {
     int *path = nullptr;
     unsigned char *host_input = nullptr;
     int *host_path = nullptr;
+    unsigned char *mapped_input = nullptr;
+    int *mapped_path = nullptr;
     size_t capacity = 0;
     ~Device(){
         if(stream) cudaStreamSynchronize(stream);
@@ -128,8 +138,10 @@ struct Device {
         check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
         check(cudaMalloc(&input,MAX_SEQ));
         check(cudaMalloc(&path,(MAX_SEQ+4)*sizeof(int)));
-        check(cudaMallocHost(&host_input,MAX_SEQ));
-        check(cudaMallocHost(&host_path,(MAX_SEQ+4)*sizeof(int)));
+        check(cudaHostAlloc(&host_input,MAX_SEQ,cudaHostAllocMapped));
+        check(cudaHostAlloc(&host_path,(MAX_SEQ+4)*sizeof(int),cudaHostAllocMapped));
+        check(cudaHostGetDevicePointer(&mapped_input,host_input,0));
+        check(cudaHostGetDevicePointer(&mapped_path,host_path,0));
     }
     void reserve(size_t entries) {
         if (entries <= capacity) return;
@@ -186,11 +198,14 @@ extern "C" JNIEXPORT jintArray JNICALL BIND(computeCuda)(JNIEnv *env, jclass, jl
         if(env->ExceptionCheck()) return nullptr;
         env->GetByteArrayRegion(alt,0,m,reinterpret_cast<jbyte*>(d->host_input+n));
         if(env->ExceptionCheck()) return nullptr;
-        check(cudaMemcpyAsync(d->input,d->host_input,n+m,cudaMemcpyHostToDevice,d->stream));
-        align_kernel<<<1,32*((m+31)/32),2*(m+1)*sizeof(Cell),d->stream>>>(
-            d->input,n,m,match,miss,open,extend,mode,d->trace,d->path);
+        const bool mapped = n+m <= 2048;
+        if (!mapped) check(cudaMemcpyAsync(d->input,d->host_input,n+m,cudaMemcpyHostToDevice,d->stream));
+        const size_t shared = 2*(m+1)*sizeof(Cell) + (mapped ? n+m : 0);
+        align_kernel<<<1,32*((m+31)/32),shared,d->stream>>>(
+            mapped ? d->mapped_input : d->input,n,m,match,miss,open,extend,mode,
+            d->trace,mapped ? d->mapped_path : d->path,mapped);
         check(cudaGetLastError());
-        check(cudaMemcpyAsync(d->host_path,d->path,(n+m+4)*sizeof(int),cudaMemcpyDeviceToHost,d->stream));
+        if (!mapped) check(cudaMemcpyAsync(d->host_path,d->path,(n+m+4)*sizeof(int),cudaMemcpyDeviceToHost,d->stream));
         check(cudaStreamSynchronize(d->stream));
         int runs = d->host_path[0];
         if(runs<1 || runs>n+m+2) throw std::runtime_error("Invalid CUDA traceback dimensions");

@@ -191,11 +191,20 @@ __device__ int pivot(Index f,Params p,const uint8_t* q,int n,int x,U floor,
             continue;
         }
         if(next.x[2]<floor)break;
-        candidate.info=end;
-        if(!stack.put(candidate))return -1;
+        // At the left boundary the reverse sweep stops on its very first
+        // item. Only the furthest interval can be emitted there. Do not
+        // spill all shorter widths into the global-memory frontier.
+        if(x) {
+            candidate.info=end;
+            if(!stack.put(candidate))return -1;
+        }
         candidate=next;
     }
     candidate.info=end;
+    if(!x) {
+        if(end>=p.minimum && !out.put(candidate))return -1;
+        return end;
+    }
     if(!stack.put(candidate))return -1;
     int mark=out.size;
     int lo=0;
@@ -548,7 +557,11 @@ struct Engine {
 void schedule(Results& results, int ends) {
     const int n=int(results.records.size())/ends;
     results.order.resize(n);
-    size_t positions[5]={};
+    // Logarithmic buckets keep exceptionally repetitive pairs at the
+    // front even when thousands of other pairs exceed 1024 suffixes.
+    // Preserve locality for the low-cost majority.
+    constexpr int buckets=18;
+    size_t positions[buckets]={};
     auto group=[&](int task) {
         int hits=0;
         for(int j=task*ends;j<(task+1)*ends;++j) {
@@ -556,7 +569,9 @@ void schedule(Results& results, int ends) {
             if(m.size<0)return 0;
             hits+=m.used;
         }
-        return hits>=1024 ? 1 : hits>=128 ? 2 : hits>=16 ? 3 : 4;
+        if(hits<16)return buckets-1;
+        const int power=31-__builtin_clz(unsigned(hits));
+        return std::max(1,buckets-2-(power-4));
     };
     for(int i=0;i<n;++i)++positions[group(i)];
     size_t first=0;
